@@ -1,0 +1,9 @@
+*.exe
+*.zip
+*.ini
+*.log
+*.bak
+watchlist.txt
+.vs/
+bin/
+obj/
