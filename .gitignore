@@ -4,6 +4,7 @@
 *.log
 *.bak
 watchlist.txt
+sim_portfolio.txt
 .vs/
 bin/
 obj/

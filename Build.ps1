@@ -10,6 +10,10 @@ $out = Join-Path $dir 'StockFloat.exe'
     (Join-Path $dir 'Program.cs') `
     (Join-Path $dir 'MemoryBooster.cs') `
     (Join-Path $dir 'QuoteService.cs') `
+    (Join-Path $dir 'RecommendService.cs') `
+    (Join-Path $dir 'RecommendPanel.cs') `
+    (Join-Path $dir 'SimPortfolioService.cs') `
+    (Join-Path $dir 'SimPortfolioPanel.cs') `
     (Join-Path $dir 'StockDetailPanel.cs') `
     (Join-Path $dir 'StockPopupForm.cs') `
     (Join-Path $dir 'FloatBallForm.cs')

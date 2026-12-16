@@ -47,21 +47,25 @@ namespace StockFloat
         private readonly string _baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly string _configPath;
         private readonly string _watchlistPath;
+        private readonly string _simPortfolioPath;
 
         private int _canvasSize = 78;
         private float _scale = 1f;
 
         private AppConfig _cfg;
+        private SimPortfolioService _sim;
         private List<string> _symbols = new List<string>();
         private Dictionary<string, StockQuote> _quoteMap = new Dictionary<string, StockQuote>(StringComparer.OrdinalIgnoreCase);
         private StockPopupForm _popup;
         private NotifyIcon _tray;
         private Timer _quoteTimer;
+        private Timer _simTimer;
         private Timer _memTimer;
         private Timer _animTimer;
         private Timer _singleClickTimer;
         private bool _fetching;
         private bool _pendingRefresh;
+        private bool _initialSimChecked;
 
         // Memory booster visual state
         private MemoryStatusInfo _memInfo;
@@ -89,7 +93,9 @@ namespace StockFloat
 
             _configPath = Path.Combine(_baseDir, "config.ini");
             _watchlistPath = Path.Combine(_baseDir, "watchlist.txt");
+            _simPortfolioPath = Path.Combine(_baseDir, "sim_portfolio.txt");
             _cfg = QuoteService.LoadConfig(_configPath);
+            _sim = new SimPortfolioService(_simPortfolioPath);
             _symbols = QuoteService.LoadWatchlist(_watchlistPath);
             _memInfo = MemoryBooster.GetMemoryStatus();
             _displayMemPct = _memInfo.LoadPercent;
@@ -152,12 +158,15 @@ namespace StockFloat
         {
             _popup = new StockPopupForm(
                 _cfg,
+                _sim,
                 () => RefreshQuotesAsync(),
                 AddSymbol,
                 RemoveSymbol,
                 PinSymbolToBall,
                 MoveSymbolToTop,
                 SyncFromEditor,
+                () => RunSimStrategyAsync(true),
+                ManualSimSellAsync,
                 () => QuoteService.SaveConfig(_configPath, _cfg));
             _popup.VisibleChanged += (s, e) => RenderBall();
         }
@@ -190,6 +199,10 @@ namespace StockFloat
                 RefreshQuotesAsync();
             };
             _quoteTimer.Start();
+
+            _simTimer = new Timer { Interval = 60000 };
+            _simTimer.Tick += (s, e) => RunSimStrategyAsync(false);
+            _simTimer.Start();
 
             _memTimer = new Timer { Interval = 1500 };
             _memTimer.Tick += (s, e) =>
@@ -415,6 +428,8 @@ namespace StockFloat
                     if (!querySet.Contains("sh000001")) querySet.Add("sh000001");
                     if (!string.IsNullOrEmpty(_cfg.BallSymbol) && !querySet.Contains(_cfg.BallSymbol))
                         querySet.Add(_cfg.BallSymbol);
+                    foreach (var hs in _sim.GetHeldSymbols())
+                        if (!querySet.Contains(hs)) querySet.Add(hs);
 
                     var fetched = await QuoteService.FetchQuotesAsync(querySet);
                     if (IsDisposed) return;
@@ -423,6 +438,11 @@ namespace StockFloat
                         _quoteMap[kv.Key] = kv.Value;
 
                     PushDataToUi();
+                    if (!_initialSimChecked)
+                    {
+                        _initialSimChecked = true;
+                        RunSimStrategyAsync(false);
+                    }
                 } while (_pendingRefresh && !IsDisposed);
             }
             catch { }
@@ -456,6 +476,39 @@ namespace StockFloat
             _quoteMap.TryGetValue("sh000001", out idx);
 
             _popup.UpdateData(list, idx, DateTime.Now);
+            _popup.UpdateSimQuotes(_quoteMap);
+        }
+
+        private async void RunSimStrategyAsync(bool manual)
+        {
+            if (_popup != null) _popup.SetSimStrategyBusy(true);
+            try
+            {
+                var wl = _symbols.Select(s => _quoteMap.ContainsKey(s) ? _quoteMap[s] : null).Where(q => q != null).ToList();
+                await _sim.RunAutoStrategyAsync(_quoteMap, wl, manual);
+                if (IsDisposed) return;
+                PushDataToUi();
+            }
+            finally
+            {
+                if (!IsDisposed && _popup != null) _popup.SetSimStrategyBusy(false);
+            }
+        }
+
+        private async void ManualSimSellAsync(string symbol)
+        {
+            StockQuote q = null;
+            var fetched = await QuoteService.FetchQuotesAsync(new[] { symbol });
+            if (IsDisposed) return;
+            fetched.TryGetValue(symbol, out q);
+            if (q != null) _quoteMap[symbol] = q;
+            else _quoteMap.TryGetValue(symbol, out q);
+
+            string msg;
+            bool ok = _sim.TrySell(symbol, q, "手动平仓", out msg);
+            PushDataToUi();
+            if (!ok && _popup != null)
+                _popup.NotifyUserMessage(msg);
         }
 
         private bool AddSymbol(string sym)
@@ -604,6 +657,7 @@ namespace StockFloat
         {
             QuoteService.SaveConfig(_configPath, _cfg);
             _quoteTimer.Stop();
+            if (_simTimer != null) _simTimer.Stop();
             _memTimer.Stop();
             _animTimer.Stop();
             _singleClickTimer.Stop();

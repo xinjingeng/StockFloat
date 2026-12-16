@@ -18,12 +18,15 @@ namespace StockFloat
         private static extern IntPtr CreateRoundRectRgn(int l, int t, int r, int b, int w, int h);
 
         private readonly AppConfig _cfg;
+        private readonly SimPortfolioService _sim;
         private readonly Action _onRefreshRequested;
         private readonly Func<string, bool> _onAddSymbol;
         private readonly Action<string> _onRemoveSymbol;
         private readonly Action<string> _onPinToBall;
         private readonly Action<string> _onMoveToTop;
         private readonly Action<string> _onSyncEditor;
+        private readonly Action _onRunSimStrategy;
+        private readonly Action<string> _onManualSimSell;
         private readonly Action _onConfigChanged;
 
         private readonly List<StockQuote> _allQuotes = new List<StockQuote>();
@@ -32,8 +35,8 @@ namespace StockFloat
         private DateTime _lastUpdated = DateTime.MinValue;
 
         private Label _lblTitle;
+        private Label _lblTopIndex;
         private Label _lblStats;
-        private Button _btnSort;
         private Button _btnPin;
         private Button _btnRefresh;
         private Button _btnClose;
@@ -45,7 +48,14 @@ namespace StockFloat
         private Timer _toastTimer;
         private int _searchSeq;
         private List<StockSearchHit> _lastSearchHits = new List<StockSearchHit>();
+        private Panel _tabBar;
+        private Button _tabWatch;
+        private Button _tabRec;
+        private Button _tabSim;
+        private int _activeTab; // 0=自选股, 1=建仓推荐, 2=模拟仓
         private Panel _listContainer;
+        private RecommendPanel _recommendPanel;
+        private SimPortfolioPanel _simPanel;
         private Panel _sortHeader;
         private Label _colPct;
         private Label _colPrice;
@@ -53,7 +63,6 @@ namespace StockFloat
         private Label _colReset;
         private StockListCanvas _listCanvas;
         private StockDetailPanel _detailPanel;
-        private Label _lblFooterIndex;
         private Label _lblFooterTime;
         private LinkLabel _lnkSync;
 
@@ -75,21 +84,27 @@ namespace StockFloat
 
         public StockPopupForm(
             AppConfig cfg,
+            SimPortfolioService sim,
             Action onRefreshRequested,
             Func<string, bool> onAddSymbol,
             Action<string> onRemoveSymbol,
             Action<string> onPinToBall,
             Action<string> onMoveToTop,
             Action<string> onSyncEditor,
+            Action onRunSimStrategy,
+            Action<string> onManualSimSell,
             Action onConfigChanged)
         {
             _cfg = cfg;
+            _sim = sim;
             _onRefreshRequested = onRefreshRequested;
             _onAddSymbol = onAddSymbol;
             _onRemoveSymbol = onRemoveSymbol;
             _onPinToBall = onPinToBall;
             _onMoveToTop = onMoveToTop;
             _onSyncEditor = onSyncEditor;
+            _onRunSimStrategy = onRunSimStrategy;
+            _onManualSimSell = onManualSimSell;
             _onConfigChanged = onConfigChanged;
 
             using (var g = CreateGraphics())
@@ -170,13 +185,13 @@ namespace StockFloat
         {
             Padding = new Padding(1);
 
-            // 1. Header
+            // 1. Header: left title, right live 上证指数 + compact action icons
             var header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = S(42),
+                Height = S(40),
                 BackColor = BgHeader,
-                Padding = new Padding(S(10), S(6), S(8), S(4))
+                Padding = new Padding(S(10), S(6), S(6), S(5))
             };
             header.Paint += (s, e) =>
             {
@@ -188,34 +203,32 @@ namespace StockFloat
             _lblTitle = new Label
             {
                 Text = "▾ A Stock (0)",
+                Dock = DockStyle.Left,
                 AutoSize = true,
-                Location = new Point(S(10), S(11)),
+                TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
                 ForeColor = TextPrimary
             };
             AttachDrag(_lblTitle);
 
-            _lblStats = new Label
-            {
-                Text = "",
-                AutoSize = true,
-                Location = new Point(S(116), S(13)),
-                Font = new Font("Consolas", 8.5f),
-                ForeColor = TextMuted
-            };
-            AttachDrag(_lblStats);
-
-            int rightPad = S(8);
-            int iconW = S(26);
+            int iconW = S(24);
             int iconH = S(26);
-            int topY = S(8);
+            var rightIcons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                BackColor = BgHeader,
+                Padding = new Padding(S(2), 0, 0, 0),
+                Margin = Padding.Empty
+            };
 
-            _btnClose = MakeIconBtn("✕", "收起", Width - rightPad - iconW, topY, iconW, iconH);
-            _btnClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnClose.Click += (s, e) => Hide();
+            _btnRefresh = MakeIconBtn("↻", "立即刷新行情", 0, 0, iconW, iconH);
+            _btnRefresh.Margin = new Padding(S(2), 0, 0, 0);
+            _btnRefresh.Click += (s, e) => _onRefreshRequested();
 
-            _btnPin = MakeIconBtn("📌", "固定窗口（再次点击悬浮球关闭）", _btnClose.Left - S(4) - iconW, topY, iconW, iconH);
-            _btnPin.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnPin = MakeIconBtn("📌", "固定窗口（不自动收起）", 0, 0, iconW, iconH);
+            _btnPin.Margin = new Padding(S(2), 0, 0, 0);
             _btnPin.Click += (s, e) =>
             {
                 _cfg.Pinned = !_cfg.Pinned;
@@ -223,30 +236,69 @@ namespace StockFloat
                 _onConfigChanged();
             };
 
-            _btnRefresh = MakeIconBtn("↻", "立即刷新行情", _btnPin.Left - S(4) - iconW, topY, iconW, iconH);
-            _btnRefresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnRefresh.Click += (s, e) => _onRefreshRequested();
+            _btnClose = MakeIconBtn("✕", "收起", 0, 0, iconW, iconH);
+            _btnClose.Margin = new Padding(S(2), 0, 0, 0);
+            _btnClose.Click += (s, e) => Hide();
 
-            int sortW = S(76);
-            _btnSort = new Button
+            rightIcons.Controls.AddRange(new Control[] { _btnRefresh, _btnPin, _btnClose });
+
+            _lblTopIndex = new Label
             {
-                Text = GetSortLabel() + " ▾",
-                Location = new Point(_btnRefresh.Left - S(6) - sortW, topY),
-                Size = new Size(sortW, iconH),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                FlatStyle = FlatStyle.Flat,
-                UseCompatibleTextRendering = false,
-                BackColor = Color.FromArgb(48, 52, 58),
-                ForeColor = TextPrimary,
-                Font = new Font("Microsoft YaHei UI", 8.5f),
+                Text = "上证 --",
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleRight,
+                AutoEllipsis = true,
+                Font = new Font("Consolas", 8.8f, FontStyle.Bold),
+                ForeColor = TextMuted,
+                Padding = new Padding(S(4), 0, S(4), 0),
                 Cursor = Cursors.Hand
             };
-            _btnSort.FlatAppearance.BorderSize = 1;
-            _btnSort.FlatAppearance.BorderColor = Color.FromArgb(72, 76, 84);
-            _btnSort.FlatAppearance.MouseOverBackColor = Color.FromArgb(62, 66, 74);
-            _btnSort.Click += (s, e) => ShowSortMenu();
+            new ToolTip().SetToolTip(_lblTopIndex, "点击查看上证指数分时/日K走势");
+            _lblTopIndex.Click += (s, e) =>
+            {
+                if (_indexQuote != null && _indexQuote.Loaded)
+                    ShowDetailView(_indexQuote);
+            };
 
-            header.Controls.AddRange(new Control[] { _lblTitle, _lblStats, _btnSort, _btnRefresh, _btnPin, _btnClose });
+            header.Controls.Add(_lblTopIndex);
+            header.Controls.Add(_lblTitle);
+            header.Controls.Add(rightIcons);
+
+            // 1.5 Mode Switch Tab Bar: 自选股 | 建仓推荐 | 模拟仓
+            _tabBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = S(32),
+                BackColor = Color.FromArgb(32, 34, 38),
+                Padding = new Padding(S(10), S(4), S(10), S(4))
+            };
+            _tabBar.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(BorderColor))
+                    e.Graphics.DrawLine(pen, 0, _tabBar.Height - 1, _tabBar.Width, _tabBar.Height - 1);
+            };
+            var tabLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = Color.FromArgb(32, 34, 38)
+            };
+            tabLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36f));
+            tabLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32f));
+            tabLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32f));
+
+            _tabWatch = MakeModeTab("自选股");
+            _tabWatch.Click += (s, e) => SwitchMainTab(0);
+            _tabRec = MakeModeTab("建仓推荐");
+            _tabRec.Click += (s, e) => SwitchMainTab(1);
+            _tabSim = MakeModeTab("模拟仓");
+            _tabSim.Click += (s, e) => SwitchMainTab(2);
+
+            tabLayout.Controls.Add(_tabWatch, 0, 0);
+            tabLayout.Controls.Add(_tabRec, 1, 0);
+            tabLayout.Controls.Add(_tabSim, 2, 0);
+            _tabBar.Controls.Add(tabLayout);
 
             // 2. Search / Quick Add Bar (crisp high-DPI sizing & contrast)
             var searchPanel = new Panel
@@ -379,15 +431,21 @@ namespace StockFloat
             };
             _colPct = MakeSortCol("涨跌幅", S(36), S(74), ContentAlignment.MiddleRight, () =>
             {
-                SetSortMode(_cfg.SortMode == 0 ? 1 : 0);
+                // 3-state cycle: 正序(跌幅↑ 0) → 倒序(涨幅↓ 1) → 不排序(8)
+                int next = _cfg.SortMode == 0 ? 1 : (_cfg.SortMode == 1 ? 8 : 0);
+                SetSortMode(next);
             });
             _colPrice = MakeSortCol("现价", S(114), S(64), ContentAlignment.MiddleRight, () =>
             {
-                SetSortMode(_cfg.SortMode == 2 ? 3 : 2);
+                // 3-state cycle: 正序(现价↑ 3) → 倒序(现价↓ 2) → 不排序(8)
+                int next = _cfg.SortMode == 3 ? 2 : (_cfg.SortMode == 2 ? 8 : 3);
+                SetSortMode(next);
             });
             _colName = MakeSortCol("名称", S(188), S(106), ContentAlignment.MiddleLeft, () =>
             {
-                SetSortMode(_cfg.SortMode == 4 ? 5 : 4);
+                // 3-state cycle: 正序(名称↑ 4) → 倒序(名称↓ 5) → 不排序(8)
+                int next = _cfg.SortMode == 4 ? 5 : (_cfg.SortMode == 5 ? 8 : 4);
+                SetSortMode(next);
             });
             _colReset = MakeSortCol("更多排序▾", Width - S(78), S(70), ContentAlignment.MiddleRight, () => ShowSortMenu());
             _colReset.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -407,20 +465,14 @@ namespace StockFloat
                     e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
             };
 
-            _lblFooterIndex = new Label
+            _lblStats = new Label
             {
-                Text = "上证指数 --",
+                Text = "涨0 跌0",
                 Dock = DockStyle.Left,
                 AutoSize = true,
                 Font = new Font("Consolas", 8.5f),
                 ForeColor = TextMuted,
-                Padding = new Padding(0, 2, 0, 0),
-                Cursor = Cursors.Hand
-            };
-            _lblFooterIndex.Click += (s, e) =>
-            {
-                if (_indexQuote != null && _indexQuote.Loaded)
-                    ShowDetailView(_indexQuote);
+                Padding = new Padding(0, 2, 0, 0)
             };
 
             _lnkSync = new LinkLabel
@@ -446,7 +498,7 @@ namespace StockFloat
                 Padding = new Padding(0, 3, 4, 0)
             };
 
-            footer.Controls.Add(_lblFooterIndex);
+            footer.Controls.Add(_lblStats);
             footer.Controls.Add(_lblFooterTime);
             footer.Controls.Add(_lnkSync);
 
@@ -470,6 +522,27 @@ namespace StockFloat
             _listContainer.Controls.Add(_lblToast);
             _listContainer.Controls.Add(searchPanel);
 
+            _recommendPanel = new RecommendPanel(
+                _cfg,
+                () => new List<StockQuote>(_allQuotes),
+                sym => _allQuotes.Any(q => string.Equals(q.Symbol, sym, StringComparison.OrdinalIgnoreCase)),
+                sym => _onAddSymbol(sym),
+                item => OpenRecommendedDetailAsync(item))
+            {
+                Visible = false
+            };
+
+            _simPanel = new SimPortfolioPanel(
+                _cfg,
+                _sim,
+                () => { if (_onRunSimStrategy != null) _onRunSimStrategy(); },
+                sym => { if (_onManualSimSell != null) _onManualSimSell(sym); },
+                sym => OpenSymbolDetailAsync(sym),
+                () => _onRefreshRequested())
+            {
+                Visible = false
+            };
+
             _detailPanel = new StockDetailPanel(
                 _cfg,
                 ShowListView,
@@ -479,12 +552,16 @@ namespace StockFloat
             };
 
             Controls.Add(_detailPanel);
+            Controls.Add(_simPanel);
+            Controls.Add(_recommendPanel);
             Controls.Add(_listContainer);
+            Controls.Add(_tabBar);
             Controls.Add(header);
             Controls.Add(footer);
 
             UpdatePinVisual();
             UpdateSortHeaders();
+            UpdateMainTabStyles();
         }
 
         private void AttachDrag(Control c)
@@ -548,7 +625,6 @@ namespace StockFloat
         private void SetSortMode(int mode)
         {
             _cfg.SortMode = mode;
-            _btnSort.Text = GetSortLabel() + " ▾";
             UpdateSortHeaders();
             ApplyFilterAndSort();
             _onConfigChanged();
@@ -560,20 +636,21 @@ namespace StockFloat
             var menu = new ContextMenuStrip();
             menu.Closed += (s, e) => _suppressAutoHide = false;
 
-            AddSortMenuItem(menu, "跌幅从大到小 (跌幅↑)", 0);
-            AddSortMenuItem(menu, "涨幅从高到低 (涨幅↓)", 1);
+            AddSortMenuItem(menu, "不排序（自选默认顺序）", 8);
             menu.Items.Add(new ToolStripSeparator());
-            AddSortMenuItem(menu, "现价从高到低 (现价↓)", 2);
-            AddSortMenuItem(menu, "现价从低到高 (现价↑)", 3);
+            AddSortMenuItem(menu, "涨跌幅 正序 (跌幅↑)", 0);
+            AddSortMenuItem(menu, "涨跌幅 倒序 (涨幅↓)", 1);
             menu.Items.Add(new ToolStripSeparator());
-            AddSortMenuItem(menu, "名称 A → Z", 4);
-            AddSortMenuItem(menu, "名称 Z → A", 5);
+            AddSortMenuItem(menu, "现价 正序 (低→高)", 3);
+            AddSortMenuItem(menu, "现价 倒序 (高→低)", 2);
             menu.Items.Add(new ToolStripSeparator());
-            AddSortMenuItem(menu, "成交额从高到低 (成交额↓)", 6);
-            AddSortMenuItem(menu, "换手率从高到低 (换手↓)", 7);
-            AddSortMenuItem(menu, "自选默认顺序", 8);
+            AddSortMenuItem(menu, "名称 正序 (A→Z)", 4);
+            AddSortMenuItem(menu, "名称 倒序 (Z→A)", 5);
+            menu.Items.Add(new ToolStripSeparator());
+            AddSortMenuItem(menu, "成交额 倒序 (高→低)", 6);
+            AddSortMenuItem(menu, "换手率 倒序 (高→低)", 7);
 
-            menu.Show(_btnSort, new Point(0, _btnSort.Height + 2));
+            menu.Show(_colReset, new Point(_colReset.Width - menu.PreferredSize.Width, _colReset.Height + 2));
         }
 
         private void AddSortMenuItem(ContextMenuStrip menu, string text, int mode)
@@ -597,8 +674,8 @@ namespace StockFloat
             _colName.Text = _cfg.SortMode == 4 ? "名称 ▲" : (_cfg.SortMode == 5 ? "名称 ▼" : "名称");
             _colName.ForeColor = (_cfg.SortMode == 4 || _cfg.SortMode == 5) ? activeCol : TextMuted;
 
-            _colReset.Text = _cfg.SortMode == 6 ? "成交额▼" : (_cfg.SortMode == 7 ? "换手率▼" : (_cfg.SortMode == 8 ? "默认顺序" : "更多▾"));
-            _colReset.ForeColor = (_cfg.SortMode >= 6) ? activeCol : TextMuted;
+            _colReset.Text = _cfg.SortMode == 6 ? "成交额▼" : (_cfg.SortMode == 7 ? "换手率▼" : (_cfg.SortMode == 8 ? "不排序" : "更多▾"));
+            _colReset.ForeColor = (_cfg.SortMode == 6 || _cfg.SortMode == 7) ? activeCol : TextMuted;
         }
 
         private string GetSortLabel()
@@ -613,7 +690,7 @@ namespace StockFloat
                 case 5: return "名称↓";
                 case 6: return "成交额";
                 case 7: return "换手率";
-                default: return "默认";
+                default: return "不排序";
             }
         }
 
@@ -828,10 +905,94 @@ namespace StockFloat
             }
         }
 
+        private Button MakeModeTab(string text)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(S(2), 0, S(2), 0),
+                FlatStyle = FlatStyle.Flat,
+                UseCompatibleTextRendering = false,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private void SwitchMainTab(int tabIdx)
+        {
+            _activeTab = tabIdx;
+            _detailPanel.Visible = false;
+            _tabBar.Visible = true;
+            _listContainer.Visible = tabIdx == 0;
+            _recommendPanel.Visible = tabIdx == 1;
+            _simPanel.Visible = tabIdx == 2;
+            if (tabIdx == 1)
+            {
+                _recommendPanel.BringToFront();
+                _recommendPanel.EnsureLoaded();
+            }
+            else if (tabIdx == 2)
+            {
+                _simPanel.BringToFront();
+                _simPanel.RefreshView();
+            }
+            else
+            {
+                _listContainer.BringToFront();
+            }
+            UpdateMainTabStyles();
+        }
+
+        private void UpdateMainTabStyles()
+        {
+            if (_tabWatch == null || _tabRec == null || _tabSim == null) return;
+            _tabWatch.BackColor = _activeTab == 0 ? Color.FromArgb(14, 124, 232) : Color.FromArgb(44, 47, 53);
+            _tabWatch.ForeColor = _activeTab == 0 ? Color.White : TextMuted;
+            _tabRec.BackColor = _activeTab == 1 ? Color.FromArgb(14, 124, 232) : Color.FromArgb(44, 47, 53);
+            _tabRec.ForeColor = _activeTab == 1 ? Color.White : Color.FromArgb(245, 204, 96);
+            _tabSim.BackColor = _activeTab == 2 ? Color.FromArgb(14, 124, 232) : Color.FromArgb(44, 47, 53);
+            _tabSim.ForeColor = _activeTab == 2 ? Color.White : Color.FromArgb(110, 231, 183);
+        }
+
+        private async void OpenSymbolDetailAsync(string symbol)
+        {
+            if (string.IsNullOrEmpty(symbol)) return;
+            var existing = _allQuotes.FirstOrDefault(q => string.Equals(q.Symbol, symbol, StringComparison.OrdinalIgnoreCase));
+            ShowDetailView(existing ?? new StockQuote { Symbol = symbol, Code = symbol.Length > 2 ? symbol.Substring(2) : symbol, Name = symbol });
+            try
+            {
+                var fetched = await QuoteService.FetchQuotesAsync(new[] { symbol });
+                StockQuote full;
+                if (!IsDisposed && _detailPanel.Visible && fetched.TryGetValue(symbol, out full))
+                    _detailPanel.UpdateLiveQuote(full);
+            }
+            catch { }
+        }
+
+        private async void OpenRecommendedDetailAsync(RecommendItem item)
+        {
+            if (item == null) return;
+            ShowDetailView(item.Quote);
+            try
+            {
+                var fetched = await QuoteService.FetchQuotesAsync(new[] { item.Symbol });
+                StockQuote full;
+                if (!IsDisposed && _detailPanel.Visible && fetched.TryGetValue(item.Symbol, out full))
+                    _detailPanel.UpdateLiveQuote(full);
+            }
+            catch { }
+        }
+
         public void ShowDetailView(StockQuote quote)
         {
             if (quote == null) return;
+            _tabBar.Visible = false;
             _listContainer.Visible = false;
+            _recommendPanel.Visible = false;
+            _simPanel.Visible = false;
             _detailPanel.Visible = true;
             _detailPanel.BringToFront();
             _detailPanel.ShowStock(quote);
@@ -840,8 +1001,29 @@ namespace StockFloat
         public void ShowListView()
         {
             _detailPanel.Visible = false;
-            _listContainer.Visible = true;
-            _listContainer.BringToFront();
+            _tabBar.Visible = true;
+            _listContainer.Visible = _activeTab == 0;
+            _recommendPanel.Visible = _activeTab == 1;
+            _simPanel.Visible = _activeTab == 2;
+            if (_activeTab == 1) _recommendPanel.BringToFront();
+            else if (_activeTab == 2) _simPanel.BringToFront();
+            else _listContainer.BringToFront();
+        }
+
+        public void UpdateSimQuotes(Dictionary<string, StockQuote> quoteMap)
+        {
+            if (_simPanel != null) _simPanel.UpdateQuotes(quoteMap);
+        }
+
+        public void SetSimStrategyBusy(bool busy)
+        {
+            if (_simPanel != null) _simPanel.SetStrategyBusy(busy);
+        }
+
+        public void NotifyUserMessage(string msg)
+        {
+            if (_activeTab == 0) ShowToast(msg, false, true);
+            else MessageBox.Show(this, msg, "模拟仓提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         public void UpdateData(List<StockQuote> quotes, StockQuote indexQuote, DateTime updatedAt)
@@ -854,6 +1036,7 @@ namespace StockFloat
             int up = quotes.Count(q => q.Loaded && q.Percent > 0.0001);
             int down = quotes.Count(q => q.Loaded && q.Percent < -0.0001);
             _lblTitle.Text = "▾ A Stock (" + quotes.Count + ")";
+            if (_tabWatch != null) _tabWatch.Text = "自选股 (" + quotes.Count + ")";
             _lblStats.Text = _cfg.StealthMode
                 ? ("↑" + up + " ↓" + down)
                 : ("涨" + up + " 跌" + down);
@@ -861,16 +1044,15 @@ namespace StockFloat
             if (indexQuote != null && indexQuote.Loaded)
             {
                 string sign = indexQuote.Percent > 0 ? "+" : "";
-                _lblFooterIndex.Text = indexQuote.Name + " " + indexQuote.Price.ToString("F2") +
-                    " (" + sign + indexQuote.Percent.ToString("F2") + "%)";
+                _lblTopIndex.Text = "上证 " + indexQuote.Price.ToString("F2") + " " + sign + indexQuote.Percent.ToString("F2") + "%";
                 if (_cfg.StealthMode)
-                    _lblFooterIndex.ForeColor = TextMuted;
+                    _lblTopIndex.ForeColor = TextMuted;
                 else if (indexQuote.Percent > 0.0001)
-                    _lblFooterIndex.ForeColor = Color.FromArgb(244, 71, 71);
+                    _lblTopIndex.ForeColor = Color.FromArgb(244, 78, 78);
                 else if (indexQuote.Percent < -0.0001)
-                    _lblFooterIndex.ForeColor = Color.FromArgb(46, 204, 113);
+                    _lblTopIndex.ForeColor = Color.FromArgb(46, 204, 113);
                 else
-                    _lblFooterIndex.ForeColor = TextMuted;
+                    _lblTopIndex.ForeColor = TextMuted;
             }
 
             string marketTag = QuoteService.IsTradingTimeNow() ? "交易中" : "已收盘";
@@ -892,6 +1074,8 @@ namespace StockFloat
             Opacity = _cfg.Opacity;
             UpdatePinVisual();
             _listCanvas.Invalidate();
+            _recommendPanel.RefreshTheme();
+            _simPanel.RefreshView();
             _detailPanel.RefreshTheme();
             UpdateData(new List<StockQuote>(_allQuotes), _indexQuote, _lastUpdated == DateTime.MinValue ? DateTime.Now : _lastUpdated);
         }
