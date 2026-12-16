@@ -1,7 +1,16 @@
+param([switch]$NoRestart)
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $out = Join-Path $dir 'StockFloat.exe'
+
+if (-not $NoRestart) {
+    Get-Process -Name 'StockFloat' -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -eq $out } catch { $true }
+    } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 250
+}
+
 & $csc /nologo /target:winexe /optimize+ /utf8output /out:$out `
     /reference:System.dll `
     /reference:System.Core.dll `
@@ -10,6 +19,7 @@ $out = Join-Path $dir 'StockFloat.exe'
     (Join-Path $dir 'Program.cs') `
     (Join-Path $dir 'MemoryBooster.cs') `
     (Join-Path $dir 'QuoteService.cs') `
+    (Join-Path $dir 'StrategyBrain.cs') `
     (Join-Path $dir 'RecommendService.cs') `
     (Join-Path $dir 'RecommendPanel.cs') `
     (Join-Path $dir 'SimPortfolioService.cs') `
@@ -19,3 +29,8 @@ $out = Join-Path $dir 'StockFloat.exe'
     (Join-Path $dir 'FloatBallForm.cs')
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 Write-Host "Built: $out ($((Get-Item $out).Length) bytes)"
+
+if (-not $NoRestart) {
+    Start-Process -FilePath $out -WorkingDirectory $dir
+    Write-Host "Restarted: $out"
+}

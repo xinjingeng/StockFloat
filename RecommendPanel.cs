@@ -12,6 +12,7 @@ namespace StockFloat
     {
         private readonly AppConfig _cfg;
         private readonly Func<List<StockQuote>> _getWatchlistQuotes;
+        private readonly Func<StrategyParams> _getBrainParams;
         private readonly Func<string, bool> _isInWatchlist;
         private readonly Func<string, bool> _onAddWatchlist;
         private readonly Action<RecommendItem> _onOpenDetail;
@@ -44,12 +45,14 @@ namespace StockFloat
         public RecommendPanel(
             AppConfig cfg,
             Func<List<StockQuote>> getWatchlistQuotes,
+            Func<StrategyParams> getBrainParams,
             Func<string, bool> isInWatchlist,
             Func<string, bool> onAddWatchlist,
             Action<RecommendItem> onOpenDetail)
         {
             _cfg = cfg;
             _getWatchlistQuotes = getWatchlistQuotes;
+            _getBrainParams = getBrainParams;
             _isInWatchlist = isInWatchlist;
             _onAddWatchlist = onAddWatchlist;
             _onOpenDetail = onOpenDetail;
@@ -196,7 +199,8 @@ namespace StockFloat
             try
             {
                 var wl = _getWatchlistQuotes != null ? _getWatchlistQuotes() : null;
-                var res = await RecommendService.ScreenAsync(_maxPrice, wl, _watchlistOnly);
+                var bp = _getBrainParams != null ? _getBrainParams() : null;
+                var res = await RecommendService.ScreenAsync(_maxPrice, wl, _watchlistOnly, bp);
                 if (IsDisposed) return;
                 _items = res;
                 _lastScreenAt = DateTime.UtcNow;

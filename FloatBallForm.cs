@@ -48,12 +48,14 @@ namespace StockFloat
         private readonly string _configPath;
         private readonly string _watchlistPath;
         private readonly string _simPortfolioPath;
+        private readonly string _strategyBrainPath;
 
         private int _canvasSize = 78;
         private float _scale = 1f;
 
         private AppConfig _cfg;
         private SimPortfolioService _sim;
+        private StrategyBrain _brain;
         private List<string> _symbols = new List<string>();
         private Dictionary<string, StockQuote> _quoteMap = new Dictionary<string, StockQuote>(StringComparer.OrdinalIgnoreCase);
         private StockPopupForm _popup;
@@ -94,8 +96,10 @@ namespace StockFloat
             _configPath = Path.Combine(_baseDir, "config.ini");
             _watchlistPath = Path.Combine(_baseDir, "watchlist.txt");
             _simPortfolioPath = Path.Combine(_baseDir, "sim_portfolio.txt");
+            _strategyBrainPath = Path.Combine(_baseDir, "strategy_brain.txt");
             _cfg = QuoteService.LoadConfig(_configPath);
             _sim = new SimPortfolioService(_simPortfolioPath);
+            _brain = new StrategyBrain(_strategyBrainPath);
             _symbols = QuoteService.LoadWatchlist(_watchlistPath);
             _memInfo = MemoryBooster.GetMemoryStatus();
             _displayMemPct = _memInfo.LoadPercent;
@@ -159,6 +163,7 @@ namespace StockFloat
             _popup = new StockPopupForm(
                 _cfg,
                 _sim,
+                _brain,
                 () => RefreshQuotesAsync(),
                 AddSymbol,
                 RemoveSymbol,
@@ -166,6 +171,7 @@ namespace StockFloat
                 MoveSymbolToTop,
                 SyncFromEditor,
                 () => RunSimStrategyAsync(true),
+                () => RunDailyEvolutionAsync(true),
                 ManualSimSellAsync,
                 () => QuoteService.SaveConfig(_configPath, _cfg));
             _popup.VisibleChanged += (s, e) => RenderBall();
@@ -201,7 +207,13 @@ namespace StockFloat
             _quoteTimer.Start();
 
             _simTimer = new Timer { Interval = 60000 };
-            _simTimer.Tick += (s, e) => RunSimStrategyAsync(false);
+            _simTimer.Tick += (s, e) =>
+            {
+                if (_brain.ShouldAutoEvolveToday())
+                    RunDailyEvolutionAsync(false);
+                else
+                    RunSimStrategyAsync(false);
+            };
             _simTimer.Start();
 
             _memTimer = new Timer { Interval = 1500 };
@@ -485,9 +497,29 @@ namespace StockFloat
             try
             {
                 var wl = _symbols.Select(s => _quoteMap.ContainsKey(s) ? _quoteMap[s] : null).Where(q => q != null).ToList();
-                await _sim.RunAutoStrategyAsync(_quoteMap, wl, manual);
+                await _sim.RunAutoStrategyAsync(_quoteMap, wl, _brain.SnapshotParams(), manual);
                 if (IsDisposed) return;
                 PushDataToUi();
+            }
+            finally
+            {
+                if (!IsDisposed && _popup != null) _popup.SetSimStrategyBusy(false);
+            }
+        }
+
+        private async void RunDailyEvolutionAsync(bool manual)
+        {
+            if (_popup != null) _popup.SetSimStrategyBusy(true);
+            try
+            {
+                StockQuote idx = null;
+                _quoteMap.TryGetValue("sh000001", out idx);
+                string msg = await _brain.EvolveDailyAsync(_sim.State, _quoteMap, idx);
+                if (IsDisposed) return;
+                _sim.SetLastActionSummary(DateTime.Now.ToString("HH:mm") + " " + msg);
+                PushDataToUi();
+                // Auto-restart cleanly after algorithm evolution so all modules reload fresh parameters
+                RestartApp();
             }
             finally
             {
@@ -625,6 +657,7 @@ namespace StockFloat
             menu.Items.Add(autoStartItem);
 
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("重新启动", null, (s, e) => RestartApp());
             menu.Items.Add("退出", null, (s, e) => ExitApp());
             return menu;
         }
@@ -651,6 +684,22 @@ namespace StockFloat
                 }
             }
             catch { }
+        }
+
+        private void RestartApp()
+        {
+            try
+            {
+                QuoteService.SaveConfig(_configPath, _cfg);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    WorkingDirectory = _baseDir,
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+            ExitApp();
         }
 
         private void ExitApp()

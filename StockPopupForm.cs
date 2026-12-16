@@ -19,6 +19,7 @@ namespace StockFloat
 
         private readonly AppConfig _cfg;
         private readonly SimPortfolioService _sim;
+        private readonly StrategyBrain _brain;
         private readonly Action _onRefreshRequested;
         private readonly Func<string, bool> _onAddSymbol;
         private readonly Action<string> _onRemoveSymbol;
@@ -26,6 +27,7 @@ namespace StockFloat
         private readonly Action<string> _onMoveToTop;
         private readonly Action<string> _onSyncEditor;
         private readonly Action _onRunSimStrategy;
+        private readonly Action _onEvolveBrain;
         private readonly Action<string> _onManualSimSell;
         private readonly Action _onConfigChanged;
 
@@ -85,6 +87,7 @@ namespace StockFloat
         public StockPopupForm(
             AppConfig cfg,
             SimPortfolioService sim,
+            StrategyBrain brain,
             Action onRefreshRequested,
             Func<string, bool> onAddSymbol,
             Action<string> onRemoveSymbol,
@@ -92,11 +95,13 @@ namespace StockFloat
             Action<string> onMoveToTop,
             Action<string> onSyncEditor,
             Action onRunSimStrategy,
+            Action onEvolveBrain,
             Action<string> onManualSimSell,
             Action onConfigChanged)
         {
             _cfg = cfg;
             _sim = sim;
+            _brain = brain;
             _onRefreshRequested = onRefreshRequested;
             _onAddSymbol = onAddSymbol;
             _onRemoveSymbol = onRemoveSymbol;
@@ -104,6 +109,7 @@ namespace StockFloat
             _onMoveToTop = onMoveToTop;
             _onSyncEditor = onSyncEditor;
             _onRunSimStrategy = onRunSimStrategy;
+            _onEvolveBrain = onEvolveBrain;
             _onManualSimSell = onManualSimSell;
             _onConfigChanged = onConfigChanged;
 
@@ -525,6 +531,7 @@ namespace StockFloat
             _recommendPanel = new RecommendPanel(
                 _cfg,
                 () => new List<StockQuote>(_allQuotes),
+                () => _brain.SnapshotParams(),
                 sym => _allQuotes.Any(q => string.Equals(q.Symbol, sym, StringComparison.OrdinalIgnoreCase)),
                 sym => _onAddSymbol(sym),
                 item => OpenRecommendedDetailAsync(item))
@@ -535,7 +542,9 @@ namespace StockFloat
             _simPanel = new SimPortfolioPanel(
                 _cfg,
                 _sim,
+                _brain,
                 () => { if (_onRunSimStrategy != null) _onRunSimStrategy(); },
+                () => { if (_onEvolveBrain != null) _onEvolveBrain(); },
                 sym => { if (_onManualSimSell != null) _onManualSimSell(sym); },
                 sym => OpenSymbolDetailAsync(sym),
                 () => _onRefreshRequested())

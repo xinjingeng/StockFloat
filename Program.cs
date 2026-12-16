@@ -14,13 +14,31 @@ namespace StockFloat
         static void Main()
         {
             bool created;
-            using (var mutex = new Mutex(true, "Global\\StockFloatWidgetSingleInstance", out created))
+            using (var mutex = new Mutex(false, "Global\\StockFloatWidgetSingleInstance", out created))
             {
-                if (!created) return;
-                try { SetProcessDPIAware(); } catch { }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new FloatBallForm());
+                bool acquired = false;
+                try
+                {
+                    // Allow up to 3s for a previous instance to finish exiting during self-restart
+                    acquired = mutex.WaitOne(3000, false);
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                if (!acquired) return;
+
+                try
+                {
+                    try { SetProcessDPIAware(); } catch { }
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.Run(new FloatBallForm());
+                }
+                finally
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
             }
         }
     }

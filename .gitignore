@@ -5,6 +5,7 @@
 *.bak
 watchlist.txt
 sim_portfolio.txt
+strategy_brain.txt
 .vs/
 bin/
 obj/

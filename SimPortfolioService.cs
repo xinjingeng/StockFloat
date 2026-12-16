@@ -87,6 +87,15 @@ namespace StockFloat
             }
         }
 
+        public void SetLastActionSummary(string summary)
+        {
+            lock (_lock)
+            {
+                State.LastActionSummary = summary ?? "";
+                Save();
+            }
+        }
+
         public void ResetAccount()
         {
             lock (_lock)
@@ -321,10 +330,12 @@ namespace StockFloat
         public async Task<string> RunAutoStrategyAsync(
             Dictionary<string, StockQuote> liveQuotes,
             IEnumerable<StockQuote> watchlistQuotes,
+            StrategyParams brainParams,
             bool manualTrigger)
         {
             if (_evaluating) return "策略执行中...";
             RefreshDailyUnlock();
+            var sp = brainParams ?? new StrategyParams();
 
             if (!manualTrigger && !State.AutoTradeEnabled) return "自动交易已暂停";
             if (!IsContinuousTradingTime())
@@ -339,7 +350,7 @@ namespace StockFloat
             {
                 var actions = new List<string>();
 
-                // 1. Refresh peak prices & evaluate T+1 sell rules (止损 / 移动止盈)
+                // 1. Refresh peak prices & evaluate T+1 sell rules using evolved risk thresholds
                 List<SimPosition> snapshot;
                 lock (_lock) snapshot = State.Positions.ToList();
 
@@ -361,9 +372,9 @@ namespace StockFloat
                         double drawFromPeak = pos.PeakPrice > 0 ? (pos.PeakPrice - q.Price) / pos.PeakPrice * 100.0 : 0;
 
                         string sellReason = null;
-                        if (pnlPct <= -5.5) sellReason = "触发止损(" + pnlPct.ToString("F1") + "%)";
-                        else if (pnlPct >= 8.5) sellReason = "达到止盈目标(+" + pnlPct.ToString("F1") + "%)";
-                        else if (peakPct >= 5.0 && drawFromPeak >= 2.8) sellReason = "移动止盈回撤保护";
+                        if (pnlPct <= sp.StopLossPct) sellReason = "v" + sp.Generation + "止损(" + pnlPct.ToString("F1") + "%) · " + pos.EntryReason;
+                        else if (pnlPct >= sp.TakeProfitPct) sellReason = "v" + sp.Generation + "止盈(+" + pnlPct.ToString("F1") + "%) · " + pos.EntryReason;
+                        else if (peakPct >= 5.0 && drawFromPeak >= sp.TrailDrawdownPct) sellReason = "v" + sp.Generation + "回撤止盈 · " + pos.EntryReason;
 
                         if (sellReason != null)
                         {
@@ -373,8 +384,8 @@ namespace StockFloat
                     }
                 }
 
-                // 2. Evaluate new buys (max 3 positions, <=50 RMB, keep >=20% cash buffer)
-                const int maxPositions = 3;
+                // 2. Evaluate new buys using evolved MinEntryScore, MaxPositions, TargetPosPct
+                int maxPositions = sp.MaxPositions;
                 int currentCount;
                 double cashNow;
                 double totalEquity;
@@ -392,38 +403,42 @@ namespace StockFloat
                     totalEquity = cashNow + mv;
                 }
 
-                if (currentCount < maxPositions && cashNow > totalEquity * 0.25 && cashNow >= 12000)
+                if (currentCount < maxPositions && cashNow >= 3000)
                 {
-                    var picks = await RecommendService.ScreenAsync(50.0, watchlistQuotes, false).ConfigureAwait(false);
+                    var picks = await RecommendService.ScreenAsync(50.0, watchlistQuotes, false, sp).ConfigureAwait(false);
                     var eligible = picks
-                        .Where(p => p.Score >= 76 && p.Price >= 5.0 && p.Price <= 50.0 && p.Percent >= -2.5 && p.Percent <= 5.0)
+                        .Where(p => p.Score >= sp.MinEntryScore && p.Price >= 5.0 && p.Price <= 50.0 && p.Percent >= -2.5 && p.Percent <= 5.0)
                         .ToList();
 
                     if (eligible.Count > 0)
                     {
-                        var buyQuotes = await QuoteService.FetchQuotesAsync(eligible.Take(6).Select(e => e.Symbol)).ConfigureAwait(false);
+                        var buyQuotes = await QuoteService.FetchQuotesAsync(eligible.Take(8).Select(e => e.Symbol)).ConfigureAwait(false);
                         foreach (var kv in buyQuotes) liveQuotes[kv.Key] = kv.Value;
 
                         foreach (var pick in eligible)
                         {
+                            int curPosCount;
                             lock (_lock)
                             {
-                                if (State.Positions.Count >= maxPositions) break;
+                                curPosCount = State.Positions.Count;
+                                if (curPosCount >= maxPositions) break;
                                 if (State.Positions.Any(p => string.Equals(p.Symbol, pick.Symbol, StringComparison.OrdinalIgnoreCase)))
                                     continue;
                                 cashNow = State.Cash;
                             }
-                            if (cashNow < 10000) break;
+                            if (cashNow < 2500) break;
 
                             StockQuote q;
                             if (!buyQuotes.TryGetValue(pick.Symbol, out q) || !q.Loaded) q = pick.Quote;
-                            // Allocate ~26% of total equity per position (~26,000 RMB) so 3 positions use ~78% leaving ~22% cash
-                            double targetBudget = Math.Min(totalEquity * 0.27, cashNow - totalEquity * 0.15);
-                            if (targetBudget < q.Price * 100.0 + 10.0)
-                                targetBudget = Math.Min(cashNow, totalEquity * 0.27);
+                            // Full-invested 4-way split: last slot deploys all remaining usable cash (rounded down to 100-share lots)
+                            bool isLastSlot = (curPosCount == maxPositions - 1);
+                            double targetBudget = isLastSlot
+                                ? cashNow
+                                : Math.Min(cashNow, totalEquity * sp.TargetPosPct);
+                            if (targetBudget < q.Price * 100.0 + 6.0) continue;
 
                             string m;
-                            if (TryBuy(q, targetBudget, "自动建仓 · " + pick.Tag + "(" + pick.Score + "分)", out m))
+                            if (TryBuy(q, targetBudget, "v" + sp.Generation + "建仓 · " + pick.Tag + "(" + pick.Score + "分)", out m))
                                 actions.Add(m);
                         }
                     }
@@ -433,7 +448,7 @@ namespace StockFloat
                 if (actions.Count > 0)
                     summary = string.Join("；", actions);
                 else
-                    summary = DateTime.Now.ToString("HH:mm") + " 巡检完成，维持当前仓位";
+                    summary = DateTime.Now.ToString("HH:mm") + " 算法v" + sp.Generation + " 巡检完成，维持当前仓位";
 
                 lock (_lock)
                 {
