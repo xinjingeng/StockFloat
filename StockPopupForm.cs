@@ -19,7 +19,7 @@ namespace StockFloat
 
         private readonly AppConfig _cfg;
         private readonly Action _onRefreshRequested;
-        private readonly Action<string> _onAddSymbol;
+        private readonly Func<string, bool> _onAddSymbol;
         private readonly Action<string> _onRemoveSymbol;
         private readonly Action<string> _onPinToBall;
         private readonly Action<string> _onMoveToTop;
@@ -39,6 +39,12 @@ namespace StockFloat
         private Button _btnClose;
         private TextBox _tbSearch;
         private Button _btnAdd;
+        private Label _lblToast;
+        private Panel _suggestPanel;
+        private Timer _searchDebounceTimer;
+        private Timer _toastTimer;
+        private int _searchSeq;
+        private List<StockSearchHit> _lastSearchHits = new List<StockSearchHit>();
         private Panel _listContainer;
         private Panel _sortHeader;
         private Label _colPct;
@@ -70,7 +76,7 @@ namespace StockFloat
         public StockPopupForm(
             AppConfig cfg,
             Action onRefreshRequested,
-            Action<string> onAddSymbol,
+            Func<string, bool> onAddSymbol,
             Action<string> onRemoveSymbol,
             Action<string> onPinToBall,
             Action<string> onMoveToTop,
@@ -278,7 +284,7 @@ namespace StockFloat
             _btnAdd.FlatAppearance.BorderSize = 0;
             _btnAdd.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 142, 248);
             _btnAdd.FlatAppearance.MouseDownBackColor = Color.FromArgb(10, 104, 198);
-            _btnAdd.Click += (s, e) => TryAddFromInput();
+            _btnAdd.Click += (s, e) => TryAddFromInputAsync();
 
             var inputPad = new Panel
             {
@@ -295,14 +301,18 @@ namespace StockFloat
                 Font = new Font("Microsoft YaHei UI", 9.5f),
                 Text = ""
             };
-            SetPlaceholder(_tbSearch, "筛选名称 / 输入6位代码添加");
-            _tbSearch.TextChanged += (s, e) => ApplyFilterAndSort();
+            SetPlaceholder(_tbSearch, "搜名称 / 拼音 / 代码添加自选");
+            _tbSearch.TextChanged += (s, e) =>
+            {
+                ApplyFilterAndSort();
+                ScheduleOnlineSearch();
+            };
             _tbSearch.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Enter)
                 {
                     e.SuppressKeyPress = true;
-                    TryAddFromInput();
+                    TryAddFromInputAsync();
                 }
                 else if (e.KeyCode == Keys.Escape)
                 {
@@ -314,6 +324,46 @@ namespace StockFloat
             searchBoxWrap.Controls.Add(inputPad);
             searchBoxWrap.Controls.Add(_btnAdd);
             searchPanel.Controls.Add(searchBoxWrap);
+
+            // 2.2 Status Toast Banner (auto-hides after 2.5s)
+            _lblToast = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = S(24),
+                Visible = false,
+                BackColor = Color.FromArgb(24, 62, 46),
+                ForeColor = Color.FromArgb(134, 239, 172),
+                Font = new Font("Microsoft YaHei UI", 8.2f),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(S(12), 0, S(10), 0)
+            };
+
+            // 2.3 Online Search Suggestions Drawer
+            _suggestPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                Visible = false,
+                BackColor = Color.FromArgb(37, 40, 46),
+                Padding = new Padding(S(10), S(4), S(10), S(6))
+            };
+            _suggestPanel.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(62, 70, 82)))
+                    e.Graphics.DrawLine(pen, 0, _suggestPanel.Height - 1, _suggestPanel.Width, _suggestPanel.Height - 1);
+            };
+
+            _searchDebounceTimer = new Timer { Interval = 240 };
+            _searchDebounceTimer.Tick += (s, e) =>
+            {
+                _searchDebounceTimer.Stop();
+                RunOnlineSearchAsync(_tbSearch.Text.Trim());
+            };
+            _toastTimer = new Timer { Interval = 2600 };
+            _toastTimer.Tick += (s, e) =>
+            {
+                _toastTimer.Stop();
+                _lblToast.Visible = false;
+            };
 
             // 2.5 Clickable Column Sort Header
             _sortHeader = new Panel
@@ -416,6 +466,8 @@ namespace StockFloat
 
             _listContainer.Controls.Add(_listCanvas);
             _listContainer.Controls.Add(_sortHeader);
+            _listContainer.Controls.Add(_suggestPanel);
+            _listContainer.Controls.Add(_lblToast);
             _listContainer.Controls.Add(searchPanel);
 
             _detailPanel = new StockDetailPanel(
@@ -571,14 +623,208 @@ namespace StockFloat
             _btnPin.BackColor = _cfg.Pinned ? Color.FromArgb(45, 58, 72) : Color.Transparent;
         }
 
-        private void TryAddFromInput()
+        private void ShowToast(string msg, bool isSuccess, bool isWarn = false)
+        {
+            _lblToast.Text = msg;
+            if (isSuccess)
+            {
+                _lblToast.BackColor = Color.FromArgb(22, 62, 44);
+                _lblToast.ForeColor = Color.FromArgb(134, 239, 172);
+            }
+            else if (isWarn)
+            {
+                _lblToast.BackColor = Color.FromArgb(68, 52, 22);
+                _lblToast.ForeColor = Color.FromArgb(253, 224, 71);
+            }
+            else
+            {
+                _lblToast.BackColor = Color.FromArgb(72, 28, 32);
+                _lblToast.ForeColor = Color.FromArgb(252, 165, 165);
+            }
+            _lblToast.Visible = true;
+            _toastTimer.Stop();
+            _toastTimer.Start();
+        }
+
+        private void ScheduleOnlineSearch()
+        {
+            string q = _tbSearch.Text.Trim();
+            if (q.Length == 0)
+            {
+                _searchDebounceTimer.Stop();
+                _searchSeq++;
+                _lastSearchHits.Clear();
+                _suggestPanel.Visible = false;
+                return;
+            }
+            _searchDebounceTimer.Stop();
+            _searchDebounceTimer.Start();
+        }
+
+        private async void RunOnlineSearchAsync(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                _suggestPanel.Visible = false;
+                return;
+            }
+            int seq = ++_searchSeq;
+            var hits = await QuoteService.SearchStocksAsync(query);
+            if (IsDisposed || seq != _searchSeq || !string.Equals(_tbSearch.Text.Trim(), query, StringComparison.Ordinal))
+                return;
+
+            _lastSearchHits = hits;
+            RenderSuggestions(hits);
+        }
+
+        private void RenderSuggestions(List<StockSearchHit> hits)
+        {
+            _suggestPanel.SuspendLayout();
+            _suggestPanel.Controls.Clear();
+            if (hits == null || hits.Count == 0)
+            {
+                _suggestPanel.Visible = false;
+                _suggestPanel.ResumeLayout(true);
+                return;
+            }
+
+            int shown = Math.Min(5, hits.Count);
+            int rowH = S(28);
+            int headH = S(18);
+            _suggestPanel.Height = headH + shown * rowH + S(10);
+
+            var lblHead = new Label
+            {
+                Text = "在线匹配（点击直接加入自选）",
+                Location = new Point(S(10), S(3)),
+                AutoSize = true,
+                Font = new Font("Microsoft YaHei UI", 7.8f),
+                ForeColor = Color.FromArgb(140, 152, 168)
+            };
+            _suggestPanel.Controls.Add(lblHead);
+
+            for (int i = 0; i < shown; i++)
+            {
+                var hit = hits[i];
+                bool exists = _allQuotes.Any(q => string.Equals(q.Symbol, hit.Symbol, StringComparison.OrdinalIgnoreCase));
+                int y = headH + i * rowH + S(2);
+
+                var row = new Panel
+                {
+                    Location = new Point(S(8), y),
+                    Size = new Size(_suggestPanel.Width - S(16), rowH - S(2)),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    BackColor = Color.FromArgb(44, 48, 56),
+                    Cursor = Cursors.Hand
+                };
+                var lblName = new Label
+                {
+                    Text = hit.Name + "  (" + hit.Market + " " + hit.Code + ")",
+                    Dock = DockStyle.Fill,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    Padding = new Padding(S(8), 0, 0, 0),
+                    Font = new Font("Microsoft YaHei UI", 8.5f),
+                    ForeColor = TextPrimary,
+                    Cursor = Cursors.Hand
+                };
+                var btnPick = new Button
+                {
+                    Text = exists ? "已添加" : "+ 添加",
+                    Dock = DockStyle.Right,
+                    Width = S(58),
+                    Enabled = !exists,
+                    FlatStyle = FlatStyle.Flat,
+                    UseCompatibleTextRendering = false,
+                    BackColor = exists ? Color.FromArgb(56, 60, 68) : Color.FromArgb(14, 124, 232),
+                    ForeColor = exists ? TextMuted : Color.White,
+                    Font = new Font("Microsoft YaHei UI", 8f, FontStyle.Bold),
+                    Cursor = Cursors.Hand
+                };
+                btnPick.FlatAppearance.BorderSize = 0;
+
+                Action doPick = () => AddHitAndNotify(hit);
+                btnPick.Click += (s, e) => doPick();
+                lblName.Click += (s, e) => doPick();
+                row.Click += (s, e) => doPick();
+
+                row.Controls.Add(lblName);
+                row.Controls.Add(btnPick);
+                _suggestPanel.Controls.Add(row);
+            }
+
+            _suggestPanel.Visible = true;
+            _suggestPanel.ResumeLayout(true);
+        }
+
+        private void AddHitAndNotify(StockSearchHit hit)
+        {
+            if (hit == null) return;
+            bool added = _onAddSymbol(hit.Symbol);
+            _tbSearch.Clear();
+            _suggestPanel.Visible = false;
+            if (added)
+                ShowToast("✓ 已添加自选：" + hit.Name + " (" + hit.Code + ")", true);
+            else
+                ShowToast("「" + hit.Name + "」已在自选列表中", false, true);
+        }
+
+        private async void TryAddFromInputAsync()
         {
             string raw = _tbSearch.Text.Trim();
+            if (string.IsNullOrEmpty(raw))
+            {
+                _tbSearch.Focus();
+                ShowToast("请输入股票名称、拼音或 6 位代码后再点添加", false, true);
+                return;
+            }
+
             string sym = QuoteService.NormalizeSymbol(raw);
             if (sym != null)
             {
+                bool added = _onAddSymbol(sym);
                 _tbSearch.Clear();
-                _onAddSymbol(sym);
+                _suggestPanel.Visible = false;
+                if (added)
+                    ShowToast("✓ 已添加自选：" + sym.ToUpperInvariant() + "（正在刷新行情）", true);
+                else
+                    ShowToast(sym.ToUpperInvariant() + " 已在自选列表中", false, true);
+                return;
+            }
+
+            // Name or pinyin: search online via Tencent smartbox
+            _btnAdd.Enabled = false;
+            try
+            {
+                var hits = await QuoteService.SearchStocksAsync(raw);
+                if (IsDisposed) return;
+                if (hits.Count == 0)
+                {
+                    ShowToast("未找到「" + raw + "」对应的 A股/港股，请检查输入", false);
+                    return;
+                }
+                var exact = hits.FirstOrDefault(h => string.Equals(h.Name, raw, StringComparison.OrdinalIgnoreCase));
+                if (exact != null || hits.Count == 1)
+                {
+                    AddHitAndNotify(exact ?? hits[0]);
+                }
+                else
+                {
+                    // Multiple candidates: add the first if suggestions were already visible, otherwise show picker
+                    if (_suggestPanel.Visible && _lastSearchHits.Count > 0)
+                    {
+                        AddHitAndNotify(hits[0]);
+                    }
+                    else
+                    {
+                        _lastSearchHits = hits;
+                        RenderSuggestions(hits);
+                        ShowToast("找到 " + hits.Count + " 只匹配股票，请点击下方加入自选", false, true);
+                    }
+                }
+            }
+            finally
+            {
+                if (!IsDisposed) _btnAdd.Enabled = true;
             }
         }
 

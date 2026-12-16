@@ -225,7 +225,7 @@ namespace StockFloat
                 _statsGrid.Controls.Add(cell, i % 3, i / 3);
             }
 
-            // 4. Chart Tab Bar + Hover Info
+            // 4. Chart Tab Bar + Hover Info (Dock-based so it never clips off-screen)
             var tabRow = new Panel
             {
                 Dock = DockStyle.Top,
@@ -233,22 +233,29 @@ namespace StockFloat
                 BackColor = BgWindow,
                 Padding = new Padding(S(10), S(4), S(10), S(2))
             };
-            _btnTabMin = MakeTabBtn("分时", S(10));
+            var tabLeft = new Panel
+            {
+                Dock = DockStyle.Left,
+                Width = S(112),
+                BackColor = BgWindow
+            };
+            _btnTabMin = MakeTabBtn("分时", 0);
             _btnTabMin.Click += (s, e) => SwitchChartMode(false);
-            _btnTabDay = MakeTabBtn("日K", S(66));
+            _btnTabDay = MakeTabBtn("日K", S(54));
             _btnTabDay.Click += (s, e) => SwitchChartMode(true);
+            tabLeft.Controls.AddRange(new Control[] { _btnTabMin, _btnTabDay });
 
             _lblHoverInfo = new Label
             {
-                Text = "悬停图表查看明细",
-                Location = new Point(S(124), S(6)),
-                Size = new Size(S(250), S(20)),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Text = "移动十字光标查看明细",
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true,
                 Font = new Font("Consolas", 8f),
-                ForeColor = TextMuted,
+                ForeColor = Color.FromArgb(170, 180, 192),
                 TextAlign = ContentAlignment.MiddleRight
             };
-            tabRow.Controls.AddRange(new Control[] { _btnTabMin, _btnTabDay, _lblHoverInfo });
+            tabRow.Controls.Add(_lblHoverInfo);
+            tabRow.Controls.Add(tabLeft);
 
             // 5. Compact 5-level Order Book at bottom
             _orderBook = new OrderBookCanvas(_cfg)
@@ -258,13 +265,13 @@ namespace StockFloat
             };
 
             // 6. Chart Canvas fills middle
-            _chart = new StockChartCanvas(_cfg)
+            _chart = new StockChartCanvas(_cfg, _scale)
             {
                 Dock = DockStyle.Fill
             };
             _chart.HoverTextChanged += text =>
             {
-                _lblHoverInfo.Text = string.IsNullOrEmpty(text) ? "悬停图表查看明细" : text;
+                _lblHoverInfo.Text = string.IsNullOrEmpty(text) ? "移动十字光标查看明细" : text;
             };
 
             Controls.Add(_chart);
@@ -282,8 +289,8 @@ namespace StockFloat
             var b = new Button
             {
                 Text = text,
-                Location = new Point(x, S(4)),
-                Size = new Size(S(50), S(24)),
+                Location = new Point(x, S(1)),
+                Size = new Size(S(48), S(23)),
                 FlatStyle = FlatStyle.Flat,
                 UseCompatibleTextRendering = false,
                 Font = new Font("Microsoft YaHei UI", 8.5f),
@@ -465,6 +472,8 @@ namespace StockFloat
     internal class StockChartCanvas : Control
     {
         private readonly AppConfig _cfg;
+        private readonly float _scale;
+        private int S(int px) { return (int)Math.Round(px * _scale); }
         private StockQuote _quote;
         private List<MinutePoint> _minutes = new List<MinutePoint>();
         private List<KLineBar> _klines = new List<KLineBar>();
@@ -475,13 +484,16 @@ namespace StockFloat
 
         public event Action<string> HoverTextChanged;
 
-        private readonly Font _fontAxis = new Font("Consolas", 7.5f);
+        private readonly Font _fontAxis = new Font("Consolas", 7.6f);
+        private readonly Font _fontTip = new Font("Consolas", 8f);
+        private readonly Font _fontTipTitle = new Font("Microsoft YaHei UI", 8f, FontStyle.Bold);
         private static readonly Color ColorUp = Color.FromArgb(244, 78, 78);
         private static readonly Color ColorDown = Color.FromArgb(38, 200, 108);
 
-        public StockChartCanvas(AppConfig cfg)
+        public StockChartCanvas(AppConfig cfg, float scale)
         {
             _cfg = cfg;
+            _scale = scale;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             BackColor = Color.FromArgb(24, 25, 28);
@@ -690,17 +702,41 @@ namespace StockFloat
                 g.DrawString("15:00", _fontAxis, br, volRect.Right - 30, volRect.Bottom + 2);
             }
 
-            // Crosshair
+            // Crosshair + Axis Badges + Floating Info Tooltip Card
             if (_hoverIdx >= 0 && _hoverIdx < pricePts.Length)
             {
                 var pt = pricePts[_hoverIdx];
-                using (var crossPen = new Pen(Color.FromArgb(140, 200, 210, 225)) { DashStyle = DashStyle.Dot })
+                var mp = _minutes[_hoverIdx];
+                double curPct = prev > 0 ? (mp.Price - prev) / prev * 100.0 : 0.0;
+                string sign = curPct > 0 ? "+" : "";
+                Color trendCol = _cfg.StealthMode
+                    ? Color.FromArgb(220, 226, 234)
+                    : (curPct > 0.0001 ? ColorUp : (curPct < -0.0001 ? ColorDown : Color.FromArgb(220, 226, 234)));
+
+                using (var crossPen = new Pen(Color.FromArgb(165, 205, 220, 238)) { DashStyle = DashStyle.Dot })
                 {
                     g.DrawLine(crossPen, pt.X, priceRect.Top, pt.X, volRect.Bottom);
                     g.DrawLine(crossPen, priceRect.Left, pt.Y, priceRect.Right, pt.Y);
                 }
                 using (var br = new SolidBrush(Color.White))
                     g.FillEllipse(br, pt.X - 3, pt.Y - 3, 6, 6);
+
+                // Left price pill & right pct pill & bottom time pill
+                DrawAxisBadge(g, mp.Price.ToString("F2"), priceRect.Left + 1, (int)pt.Y, false, Color.FromArgb(220, 34, 78, 128), Color.White);
+                DrawAxisBadge(g, sign + curPct.ToString("F2") + "%", priceRect.Right - 1, (int)pt.Y, true, Color.FromArgb(220, 34, 78, 128), trendCol);
+                DrawBottomBadge(g, mp.Time, (int)pt.X, volRect.Bottom + 1, volRect.Left, volRect.Right);
+
+                // Floating tooltip card (flip to opposite side of cursor so it never blocks)
+                string volStr = mp.Volume >= 10000 ? (mp.Volume / 10000.0).ToString("F2") + "万手" : (mp.Volume + "手");
+                var rows = new[]
+                {
+                    new TipRow("时间", mp.Time, Color.FromArgb(220, 226, 234)),
+                    new TipRow("价格", mp.Price.ToString("F2") + " (" + sign + curPct.ToString("F2") + "%)", trendCol),
+                    new TipRow("均价", mp.AvgPrice.ToString("F2"), _cfg.StealthMode ? Color.FromArgb(190, 198, 208) : Color.FromArgb(245, 196, 72)),
+                    new TipRow("成交", volStr, Color.FromArgb(185, 196, 208))
+                };
+                bool placeRight = pt.X < priceRect.Left + priceRect.Width * 0.5f;
+                DrawTooltipCard(g, priceRect, rows, placeRight);
             }
         }
 
@@ -782,13 +818,104 @@ namespace StockFloat
 
             if (_hoverIdx >= 0 && _hoverIdx < n)
             {
+                var b = _klines[_hoverIdx];
                 float cx = priceRect.Left + (_hoverIdx + 0.5f) * step;
-                float cy = priceRect.Top + (float)((yMax - _klines[_hoverIdx].Close) / (yMax - yMin)) * priceRect.Height;
-                using (var crossPen = new Pen(Color.FromArgb(140, 200, 210, 225)) { DashStyle = DashStyle.Dot })
+                float cy = priceRect.Top + (float)((yMax - b.Close) / (yMax - yMin)) * priceRect.Height;
+                double prevC = _hoverIdx > 0 ? _klines[_hoverIdx - 1].Close : b.Open;
+                double pct = prevC > 0 ? (b.Close - prevC) / prevC * 100.0 : 0.0;
+                string sign = pct > 0 ? "+" : "";
+                Color trendCol = _cfg.StealthMode
+                    ? Color.FromArgb(220, 226, 234)
+                    : (pct > 0.0001 ? ColorUp : (pct < -0.0001 ? ColorDown : Color.FromArgb(220, 226, 234)));
+
+                using (var crossPen = new Pen(Color.FromArgb(165, 205, 220, 238)) { DashStyle = DashStyle.Dot })
                 {
                     g.DrawLine(crossPen, cx, priceRect.Top, cx, volRect.Bottom);
                     g.DrawLine(crossPen, priceRect.Left, cy, priceRect.Right, cy);
                 }
+
+                DrawAxisBadge(g, b.Close.ToString("F2"), priceRect.Left + 1, (int)cy, false, Color.FromArgb(220, 34, 78, 128), Color.White);
+                DrawBottomBadge(g, b.Date.Substring(5), (int)cx, volRect.Bottom + 1, volRect.Left, volRect.Right);
+
+                string volStr = b.Volume >= 10000 ? (b.Volume / 10000.0).ToString("F1") + "万" : b.Volume.ToString("F0");
+                var rows = new[]
+                {
+                    new TipRow("日期", b.Date, Color.FromArgb(220, 226, 234)),
+                    new TipRow("开/收", b.Open.ToString("F2") + " / " + b.Close.ToString("F2"), trendCol),
+                    new TipRow("高/低", b.High.ToString("F2") + " / " + b.Low.ToString("F2"), Color.FromArgb(204, 212, 222)),
+                    new TipRow("涨/量", sign + pct.ToString("F2") + "%  " + volStr, trendCol)
+                };
+                bool placeRight = cx < priceRect.Left + priceRect.Width * 0.5f;
+                DrawTooltipCard(g, priceRect, rows, placeRight);
+            }
+        }
+
+        private struct TipRow
+        {
+            public string Key;
+            public string Value;
+            public Color ValColor;
+            public TipRow(string k, string v, Color c) { Key = k; Value = v; ValColor = c; }
+        }
+
+        private void DrawTooltipCard(Graphics g, Rectangle priceRect, TipRow[] rows, bool placeRight)
+        {
+            int padX = S(7), padY = S(5), rowH = S(15), keyW = S(38);
+            int maxValW = 0;
+            foreach (var r in rows)
+                maxValW = Math.Max(maxValW, (int)Math.Ceiling(g.MeasureString(r.Value, _fontTip).Width));
+
+            int boxW = Math.Min(priceRect.Width - S(12), padX * 2 + keyW + maxValW + S(4));
+            int boxH = padY * 2 + rows.Length * rowH;
+            int bx = placeRight ? (priceRect.Right - boxW - S(6)) : (priceRect.Left + S(6));
+            int by = priceRect.Top + S(6);
+            var rect = new Rectangle(bx, by, boxW, boxH);
+
+            using (var bg = new SolidBrush(Color.FromArgb(225, 22, 26, 33)))
+                g.FillRectangle(bg, rect);
+            using (var border = new Pen(Color.FromArgb(180, 74, 88, 108)))
+                g.DrawRectangle(border, rect);
+
+            var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+            var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            for (int i = 0; i < rows.Length; i++)
+            {
+                int ry = by + padY + i * rowH;
+                using (var brK = new SolidBrush(Color.FromArgb(148, 158, 172)))
+                    g.DrawString(rows[i].Key, _fontTipTitle, brK, new Rectangle(bx + padX, ry, keyW, rowH), leftFmt);
+                using (var brV = new SolidBrush(rows[i].ValColor))
+                    g.DrawString(rows[i].Value, _fontTip, brV, new Rectangle(bx + padX + keyW, ry, boxW - padX * 2 - keyW, rowH), rightFmt);
+            }
+        }
+
+        private void DrawAxisBadge(Graphics g, string text, int x, int centerY, bool alignRight, Color bgColor, Color fgColor)
+        {
+            var sz = g.MeasureString(text, _fontAxis);
+            int w = (int)Math.Ceiling(sz.Width) + S(6);
+            int h = (int)Math.Ceiling(sz.Height) + S(2);
+            int bx = alignRight ? (x - w) : x;
+            int by = centerY - h / 2;
+            var r = new Rectangle(bx, by, w, h);
+            using (var br = new SolidBrush(bgColor)) g.FillRectangle(br, r);
+            using (var brT = new SolidBrush(fgColor))
+            {
+                var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(text, _fontAxis, brT, r, sf);
+            }
+        }
+
+        private void DrawBottomBadge(Graphics g, string text, int centerX, int y, int minX, int maxX)
+        {
+            var sz = g.MeasureString(text, _fontAxis);
+            int w = (int)Math.Ceiling(sz.Width) + S(8);
+            int h = (int)Math.Ceiling(sz.Height) + S(1);
+            int bx = Math.Max(minX, Math.Min(maxX - w, centerX - w / 2));
+            var r = new Rectangle(bx, y, w, h);
+            using (var br = new SolidBrush(Color.FromArgb(225, 34, 78, 128))) g.FillRectangle(br, r);
+            using (var brT = new SolidBrush(Color.White))
+            {
+                var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(text, _fontAxis, brT, r, sf);
             }
         }
 

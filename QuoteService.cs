@@ -39,6 +39,14 @@ namespace StockFloat
         public int OrderIndex;
     }
 
+    public class StockSearchHit
+    {
+        public string Symbol;
+        public string Code;
+        public string Name;
+        public string Market; // A股 / 港股
+    }
+
     public class MinutePoint
     {
         public string Time;     // "09:30"
@@ -223,6 +231,65 @@ namespace StockFloat
                 }
             }
             return result;
+        }
+
+        public static async Task<List<StockSearchHit>> SearchStocksAsync(string query)
+        {
+            var list = new List<StockSearchHit>();
+            if (string.IsNullOrWhiteSpace(query)) return list;
+
+            string trimmed = query.Trim();
+            string url = "https://smartbox.gtimg.cn/s3/?v=2&q=" + Uri.EscapeDataString(trimmed) + "&t=all";
+            string raw = await Task.Run(() => DownloadString(url, Encoding.UTF8)).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(raw)) return list;
+
+            int q1 = raw.IndexOf('"');
+            int q2 = raw.LastIndexOf('"');
+            if (q1 < 0 || q2 <= q1 + 1) return list;
+
+            string body = raw.Substring(q1 + 1, q2 - q1 - 1);
+            if (string.IsNullOrEmpty(body) || body == "N") return list;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in body.Split('^'))
+            {
+                var parts = entry.Split('~');
+                if (parts.Length < 4) continue;
+                string mkt = parts[0].Trim().ToLowerInvariant();
+                string code = parts[1].Trim();
+                string name = DecodeUnicodeEscapes(parts[2].Trim());
+
+                string sym = null;
+                string mktLabel = null;
+                if ((mkt == "sh" || mkt == "sz" || mkt == "bj") && Regex.IsMatch(code, @"^\d{6}$"))
+                {
+                    sym = mkt + code;
+                    mktLabel = mkt.ToUpperInvariant();
+                }
+                else if (mkt == "hk" && Regex.IsMatch(code, @"^\d{5}$"))
+                {
+                    sym = "hk" + code;
+                    mktLabel = "HK";
+                }
+                if (sym == null || !seen.Add(sym)) continue;
+
+                list.Add(new StockSearchHit
+                {
+                    Symbol = sym,
+                    Code = code,
+                    Name = name,
+                    Market = mktLabel
+                });
+                if (list.Count >= 8) break;
+            }
+            return list;
+        }
+
+        private static string DecodeUnicodeEscapes(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.IndexOf("\\u") < 0) return s;
+            return Regex.Replace(s, @"\\u([0-9a-fA-F]{4})", m =>
+                ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
         }
 
         public static async Task<List<MinutePoint>> FetchMinuteAsync(string symbol)

@@ -61,6 +61,7 @@ namespace StockFloat
         private Timer _animTimer;
         private Timer _singleClickTimer;
         private bool _fetching;
+        private bool _pendingRefresh;
 
         // Memory booster visual state
         private MemoryStatusInfo _memInfo;
@@ -399,22 +400,30 @@ namespace StockFloat
 
         private async void RefreshQuotesAsync()
         {
-            if (_fetching) return;
+            if (_fetching)
+            {
+                _pendingRefresh = true;
+                return;
+            }
             _fetching = true;
             try
             {
-                var querySet = new List<string>(_symbols);
-                if (!querySet.Contains("sh000001")) querySet.Add("sh000001");
-                if (!string.IsNullOrEmpty(_cfg.BallSymbol) && !querySet.Contains(_cfg.BallSymbol))
-                    querySet.Add(_cfg.BallSymbol);
+                do
+                {
+                    _pendingRefresh = false;
+                    var querySet = new List<string>(_symbols);
+                    if (!querySet.Contains("sh000001")) querySet.Add("sh000001");
+                    if (!string.IsNullOrEmpty(_cfg.BallSymbol) && !querySet.Contains(_cfg.BallSymbol))
+                        querySet.Add(_cfg.BallSymbol);
 
-                var fetched = await QuoteService.FetchQuotesAsync(querySet);
-                if (IsDisposed) return;
+                    var fetched = await QuoteService.FetchQuotesAsync(querySet);
+                    if (IsDisposed) return;
 
-                foreach (var kv in fetched)
-                    _quoteMap[kv.Key] = kv.Value;
+                    foreach (var kv in fetched)
+                        _quoteMap[kv.Key] = kv.Value;
 
-                PushDataToUi();
+                    PushDataToUi();
+                } while (_pendingRefresh && !IsDisposed);
             }
             catch { }
             finally
@@ -449,15 +458,31 @@ namespace StockFloat
             _popup.UpdateData(list, idx, DateTime.Now);
         }
 
-        private void AddSymbol(string sym)
+        private bool AddSymbol(string sym)
         {
-            if (!_symbols.Contains(sym))
+            if (string.IsNullOrWhiteSpace(sym)) return false;
+            sym = sym.Trim().ToLowerInvariant();
+            if (_symbols.Any(s => string.Equals(s, sym, StringComparison.OrdinalIgnoreCase)))
+                return false;
+
+            _symbols.Insert(0, sym);
+            QuoteService.SaveWatchlist(_watchlistPath, _symbols);
+            PushDataToUi();
+            FetchSingleQuoteAsync(sym);
+            return true;
+        }
+
+        private async void FetchSingleQuoteAsync(string sym)
+        {
+            try
             {
-                _symbols.Insert(0, sym);
-                QuoteService.SaveWatchlist(_watchlistPath, _symbols);
+                var fetched = await QuoteService.FetchQuotesAsync(new[] { sym });
+                if (IsDisposed) return;
+                foreach (var kv in fetched)
+                    _quoteMap[kv.Key] = kv.Value;
                 PushDataToUi();
-                RefreshQuotesAsync();
             }
+            catch { }
         }
 
         private void RemoveSymbol(string sym)
