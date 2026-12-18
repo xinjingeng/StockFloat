@@ -1068,14 +1068,19 @@ namespace StockFloat
             _lblFooterTime.Text = updatedAt.ToString("HH:mm:ss") + " " + marketTag;
 
             ApplyFilterAndSort();
+        }
 
-            if (_detailPanel.Visible && !string.IsNullOrEmpty(_detailPanel.CurrentSymbol))
-            {
-                var updated = quotes.FirstOrDefault(x => string.Equals(x.Symbol, _detailPanel.CurrentSymbol, StringComparison.OrdinalIgnoreCase));
-                if (updated == null && indexQuote != null && string.Equals(indexQuote.Symbol, _detailPanel.CurrentSymbol, StringComparison.OrdinalIgnoreCase))
-                    updated = indexQuote;
-                if (updated != null) _detailPanel.UpdateLiveQuote(updated);
-            }
+        public string VisibleDetailSymbol
+        {
+            get { return Visible && _detailPanel.Visible ? _detailPanel.CurrentSymbol : null; }
+        }
+
+        public void RefreshDetail(Dictionary<string, StockQuote> fetched)
+        {
+            var symbol = VisibleDetailSymbol;
+            StockQuote quote;
+            if (symbol != null && fetched.TryGetValue(symbol, out quote))
+                _detailPanel.UpdateLiveQuote(quote);
         }
 
         public void RefreshTheme()

@@ -438,17 +438,25 @@ namespace StockFloat
                     _pendingRefresh = false;
                     var querySet = new List<string>(_symbols);
                     if (!querySet.Contains("sh000001")) querySet.Add("sh000001");
+                    if (!querySet.Contains("sz399006")) querySet.Add("sz399006");
+                    if (!querySet.Contains("sh000300")) querySet.Add("sh000300");
                     if (!string.IsNullOrEmpty(_cfg.BallSymbol) && !querySet.Contains(_cfg.BallSymbol))
                         querySet.Add(_cfg.BallSymbol);
                     foreach (var hs in _sim.GetHeldSymbols())
                         if (!querySet.Contains(hs)) querySet.Add(hs);
 
+                    string detail = _popup.VisibleDetailSymbol;
+                    bool detailOnly = !string.IsNullOrEmpty(detail) && !querySet.Contains(detail);
+                    if (detailOnly) querySet.Add(detail);
                     var fetched = await QuoteService.FetchQuotesAsync(querySet);
                     if (IsDisposed) return;
 
                     foreach (var kv in fetched)
-                        _quoteMap[kv.Key] = kv.Value;
+                        if (!detailOnly || !string.Equals(kv.Key, detail, StringComparison.OrdinalIgnoreCase))
+                            _quoteMap[kv.Key] = kv.Value;
 
+                    // Only live responses can refresh the detail, including symbols outside the watchlist.
+                    _popup.RefreshDetail(fetched);
                     PushDataToUi();
                     if (!_initialSimChecked)
                     {

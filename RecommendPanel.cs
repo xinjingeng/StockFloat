@@ -24,7 +24,11 @@ namespace StockFloat
         private double _maxPrice = 50.0;
         private readonly double[] _pricePresets = { 50.0, 30.0, 20.0, 80.0 };
         private int _pricePresetIdx = 0;
-        private bool _loading;
+        private bool _loading, _qualifiedOnly, _hotOnly;
+        private int _revision;
+        private ScreenSummary _summary;
+        private Button _btnQualified, _btnHot;
+        private readonly Timer _refreshTimer = new Timer { Interval = 5000 };
         private DateTime _lastScreenAt = DateTime.MinValue;
         private List<RecommendItem> _items = new List<RecommendItem>();
 
@@ -64,6 +68,14 @@ namespace StockFloat
             BackColor = BgWindow;
             DoubleBuffered = true;
             BuildUi();
+            _refreshTimer.Tick += delegate {
+                if (Visible && QuoteService.IsTradingTimeNow()) EnsureLoaded();
+            };
+            VisibleChanged += delegate {
+                _refreshTimer.Enabled = Visible;
+                if (Visible) EnsureLoaded();
+            };
+            Disposed += delegate { _refreshTimer.Dispose(); };
         }
 
         private void BuildUi()
@@ -82,13 +94,13 @@ namespace StockFloat
                     e.Graphics.DrawLine(pen, 0, top.Height - 1, top.Width, top.Height - 1);
             };
 
-            _btnMarket = MakePill("全市场", S(10), S(62));
+            _btnMarket = MakePill("综合", S(9), S(48));
             _btnMarket.Click += (s, e) => { _watchlistOnly = false; UpdateControlStyles(); RunScreenAsync(true); };
 
-            _btnWatchOnly = MakePill("仅自选", S(76), S(60));
+            _btnWatchOnly = MakePill("自选", S(59), S(48));
             _btnWatchOnly.Click += (s, e) => { _watchlistOnly = true; UpdateControlStyles(); RunScreenAsync(true); };
 
-            _btnMaxPrice = MakePill("≤50元", S(144), S(60));
+            _btnMaxPrice = MakePill("≤50元", S(114), S(56));
             _btnMaxPrice.BackColor = Color.FromArgb(48, 52, 60);
             _btnMaxPrice.ForeColor = Color.FromArgb(250, 204, 82);
             _btnMaxPrice.Click += (s, e) =>
@@ -99,11 +111,25 @@ namespace StockFloat
                 RunScreenAsync(true);
             };
 
+            _btnHot = MakePill("热门", S(177), S(52));
+            _btnHot.Click += delegate {
+                _hotOnly = !_hotOnly;
+                UpdateControlStyles();
+                if (_summary != null) DisplayResults(false);
+            };
+            top.Controls.Add(_btnHot);
+            _btnQualified = MakePill("只看达标", S(232), S(68));
+            _btnQualified.Click += delegate {
+                _qualifiedOnly = !_qualifiedOnly;
+                UpdateControlStyles();
+                if (_summary != null) DisplayResults(false);
+            };
+            top.Controls.Add(_btnQualified);
             _btnRefresh = new Button
             {
-                Text = "↻ 刷新筛选",
+                Text = "↻ 刷新",
                 Dock = DockStyle.Right,
-                Width = S(80),
+                Width = S(66),
                 FlatStyle = FlatStyle.Flat,
                 UseCompatibleTextRendering = false,
                 BackColor = Color.FromArgb(46, 50, 58),
@@ -123,11 +149,11 @@ namespace StockFloat
             // 2. Disclaimer footer strip
             _lblHint = new Label
             {
-                Text = "基于实时行情与20日均线量化筛选 · 仅供参考，不构成投资建议",
+                Text = "2–3 日短线筛选 · 评分仅供模拟参考",
                 Dock = DockStyle.Bottom,
                 Height = S(22),
                 BackColor = Color.FromArgb(26, 27, 30),
-                ForeColor = Color.FromArgb(124, 132, 144),
+                ForeColor = Color.FromArgb(172, 182, 196),
                 Font = new Font("Microsoft YaHei UI", 7.6f),
                 TextAlign = ContentAlignment.MiddleCenter
             };
@@ -174,49 +200,99 @@ namespace StockFloat
 
         private void UpdateControlStyles()
         {
+            _btnHot.BackColor = _hotOnly ? Color.FromArgb(115, 68, 26) : Color.FromArgb(46, 49, 55);
+            _btnHot.ForeColor = _hotOnly ? Color.White : Color.FromArgb(255, 184, 95);
+            _btnQualified.BackColor = _qualifiedOnly ? AccentBlue : Color.FromArgb(46, 49, 55);
+            _btnQualified.ForeColor = _qualifiedOnly ? Color.White : TextMuted;
             _btnMarket.BackColor = !_watchlistOnly ? AccentBlue : Color.FromArgb(46, 49, 55);
             _btnMarket.ForeColor = !_watchlistOnly ? Color.White : TextMuted;
             _btnWatchOnly.BackColor = _watchlistOnly ? AccentBlue : Color.FromArgb(46, 49, 55);
             _btnWatchOnly.ForeColor = _watchlistOnly ? Color.White : TextMuted;
         }
 
+        private double _shownMaxPrice;
+        private bool _shownWatchlist;
+        private DateTime _nextScan;
+        private bool _stale;
+
         public void EnsureLoaded()
         {
-            if (_items.Count == 0 || (DateTime.UtcNow - _lastScreenAt).TotalSeconds > 60)
-                RunScreenAsync(false);
+            if (!_loading && DateTime.UtcNow >= _nextScan) RunScreenAsync(false);
+        }
+
+        private void DisplayResults(bool keepPosition)
+        {
+            var scope = _hotOnly ? _items.Where(x => x.Heat != null).ToList() : _items;
+            var shown = _qualifiedOnly ? scope.Where(x => x.Qualified).ToList() : scope;
+            string empty = "暂无符合条件的股票，可调整价格上限或筛选范围";
+            if (_hotOnly && scope.Count == 0)
+                empty = _summary.Ranks.Entries.Count == 0 ? "人气榜暂不可用，可取消「热门」查看普通筛选" :
+                    "本轮复筛没有上榜股票，可取消「热门」或调整价格上限";
+            else if (scope.Count > 0 && _qualifiedOnly)
+                empty = "本轮暂无达标项，取消「只看达标」查看原因";
+            _canvas.SetItems(shown, empty, keepPosition);
+            string source = _summary.Ranks.Sources;
+            if (_summary.HotOnlySource) source += " · 仅榜单";
+            if (_summary.HotQuotesIncomplete) source += " · 缺行情";
+            _lblHint.Text = (_stale ? "缓存 " : "") + _lastScreenAt.ToString("HH:mm") +
+                "  " + source + "  扫描" + _summary.Scanned + "  复筛" + _items.Count +
+                "  上榜" + _items.Count(x => x.Heat != null) + "  达标" + scope.Count(x => x.Qualified) +
+                "  门槛" + _summary.MinScore + "分";
         }
 
         public async void RunScreenAsync(bool force)
         {
-            if (_loading) return;
-            if (!force && _items.Count > 0 && (DateTime.UtcNow - _lastScreenAt).TotalSeconds <= 60) return;
-
+            if (_loading && !force) return;
+            int request = ++_revision;
+            bool same = _summary != null && _shownWatchlist == _watchlistOnly && _shownMaxPrice == _maxPrice;
             _loading = true;
             _btnRefresh.Enabled = false;
             _btnRefresh.Text = "筛选中...";
-            _canvas.SetLoading(true, _maxPrice, _watchlistOnly);
+            if (!same)
+            {
+                _summary = null;
+                _items = new List<RecommendItem>();
+                _canvas.SetLoading(true, _maxPrice, _watchlistOnly);
+                _lblHint.Text = "正在核对日K与资金流向";
+            }
 
             try
             {
                 var wl = _getWatchlistQuotes != null ? _getWatchlistQuotes() : null;
                 var bp = _getBrainParams != null ? _getBrainParams() : null;
-                var res = await RecommendService.ScreenAsync(_maxPrice, wl, _watchlistOnly, bp);
-                if (IsDisposed) return;
+                var info = new ScreenSummary();
+                var res = await RecommendService.ScreenCoreAsync(_maxPrice, wl, _watchlistOnly, bp, info);
+                if (IsDisposed || request != _revision) return;
+                if (info.Unavailable) throw new InvalidOperationException("No market snapshot");
                 _items = res;
-                _lastScreenAt = DateTime.UtcNow;
-                _canvas.SetItems(_items, _maxPrice, _watchlistOnly);
+                _summary = info;
+                _shownWatchlist = _watchlistOnly;
+                _shownMaxPrice = _maxPrice;
+                _stale = false;
+                _lastScreenAt = DateTime.Now;
+                _nextScan = DateTime.UtcNow.AddMinutes(1);
+                DisplayResults(same);
             }
-            catch
+            catch (Exception ex)
             {
-                if (!IsDisposed) _canvas.SetItems(new List<RecommendItem>(), _maxPrice, _watchlistOnly);
+                if (IsDisposed || request != _revision) return;
+                System.Diagnostics.Trace.WriteLine(ex.Message);
+                _nextScan = DateTime.UtcNow.AddSeconds(30);
+                _stale = true;
+                if (same) DisplayResults(true);
+                else
+                {
+                    _canvas.SetItems(_items, "行情获取失败，请稍后刷新", false);
+                    _lblHint.Text = "未获取到有效行情";
+                }
             }
             finally
             {
-                _loading = false;
-                if (!IsDisposed)
+                if (!IsDisposed && request == _revision)
                 {
+                    _loading = false;
                     _btnRefresh.Enabled = true;
-                    _btnRefresh.Text = "↻ 刷新筛选";
+                    _btnRefresh.Text = "↻ 刷新";
                 }
             }
         }
@@ -238,11 +314,12 @@ namespace StockFloat
         private bool _loading;
         private double _maxPrice = 50.0;
         private bool _watchlistOnly;
+        private string _emptyText = "";
         private int _scrollOffset;
         private int _hoverIdx = -1;
         private readonly Dictionary<int, Rectangle> _addBtnRects = new Dictionary<int, Rectangle>();
 
-        private int CardHeight { get { return S(76); } }
+        private int CardHeight { get { return S(123); } }
         private int CardGap { get { return S(6); } }
         private int Stride { get { return CardHeight + CardGap; } }
 
@@ -252,7 +329,6 @@ namespace StockFloat
         private readonly Font _fontTitle = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold);
         private readonly Font _fontNum = new Font("Consolas", 9f, FontStyle.Bold);
         private readonly Font _fontSmall = new Font("Microsoft YaHei UI", 8f);
-        private readonly Font _fontMono = new Font("Consolas", 8f);
         private readonly Font _fontBadge = new Font("Microsoft YaHei UI", 7.8f, FontStyle.Bold);
 
         private static readonly Color ColorUp = Color.FromArgb(244, 78, 78);
@@ -277,13 +353,14 @@ namespace StockFloat
             Invalidate();
         }
 
-        public void SetItems(List<RecommendItem> items, double maxPrice, bool watchlistOnly)
+        public void SetItems(List<RecommendItem> items, string emptyText, bool keepPosition)
         {
             _loading = false;
-            _items = items ?? new List<RecommendItem>();
-            _maxPrice = maxPrice;
-            _watchlistOnly = watchlistOnly;
-            _scrollOffset = 0;
+            _items = items;
+            _emptyText = emptyText;
+            if (!keepPosition) _scrollOffset = 0;
+            _hoverIdx = -1;
+            _addBtnRects.Clear();
             ClampScroll();
             Invalidate();
         }
@@ -299,19 +376,40 @@ namespace StockFloat
             if (_scrollOffset > MaxScroll) _scrollOffset = MaxScroll;
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fontTitle.Dispose();
+                _fontNum.Dispose();
+                _fontSmall.Dispose();
+                _fontBadge.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private int HitCard(Point location)
+        {
+            int offset = location.Y + _scrollOffset - S(6);
+            if (location.X < S(10) || location.X >= Width - S(16) || offset < 0 ||
+                offset % Stride >= CardHeight || offset / Stride >= _items.Count) return -1;
+            return offset / Stride;
+        }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
             _scrollOffset -= Math.Sign(e.Delta) * S(54);
             ClampScroll();
+            _hoverIdx = HitCard(e.Location);
+            _addBtnRects.Clear();
             Invalidate();
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            int idx = (e.Y + _scrollOffset - S(6)) / Stride;
-            int next = (idx >= 0 && idx < _items.Count) ? idx : -1;
+            int next = HitCard(e.Location);
             if (next != _hoverIdx) { _hoverIdx = next; Invalidate(); }
         }
 
@@ -331,12 +429,12 @@ namespace StockFloat
             {
                 if (kv.Value.Contains(e.Location) && kv.Key >= 0 && kv.Key < _items.Count)
                 {
-                    if (AddClicked != null) AddClicked(_items[kv.Key]);
+                    if (AddClicked != null && (_isInWatchlist == null || !_isInWatchlist(_items[kv.Key].Symbol))) AddClicked(_items[kv.Key]);
                     return;
                 }
             }
 
-            int idx = (e.Y + _scrollOffset - S(6)) / Stride;
+            int idx = HitCard(e.Location);
             if (idx >= 0 && idx < _items.Count && CardClicked != null)
                 CardClicked(_items[idx]);
         }
@@ -358,18 +456,18 @@ namespace StockFloat
 
             if (_loading)
             {
-                DrawCenterText(g, "正在扫描" + (_watchlistOnly ? "自选" : "全市场") + " ≤" + ((int)_maxPrice) + "元标的并计算20日均线...");
+                DrawCenterText(g, "正在扫描" + (_watchlistOnly ? "自选" : "活跃股与人气榜") + " ≤" + ((int)_maxPrice) + "元标的并计算20日均线...");
                 return;
             }
             if (_items.Count == 0)
             {
-                DrawCenterText(g, "暂无符合 ≤" + ((int)_maxPrice) + "元 条件的标的，可点击右上角刷新");
+                DrawCenterText(g, _emptyText);
                 return;
             }
 
             int padX = S(10);
             int cardW = Width - padX * 2 - S(6);
-            var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
+            var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
             var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
             var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
 
@@ -394,13 +492,13 @@ namespace StockFloat
                 // Score badge
                 Color scoreBg = _cfg.StealthMode
                     ? Color.FromArgb(58, 62, 70)
-                    : (item.Score >= 82 ? Color.FromArgb(30, 88, 62) : Color.FromArgb(72, 58, 26));
+                    : (item.Qualified ? Color.FromArgb(30, 88, 62) : Color.FromArgb(72, 58, 26));
                 Color scoreFg = _cfg.StealthMode
                     ? Color.FromArgb(215, 220, 228)
-                    : (item.Score >= 82 ? Color.FromArgb(110, 238, 170) : Color.FromArgb(252, 211, 77));
+                    : (item.Qualified ? Color.FromArgb(110, 238, 170) : Color.FromArgb(252, 211, 77));
                 var scoreRect = new Rectangle(padX + S(8), r1Y + S(2), S(38), S(18));
                 using (var br = new SolidBrush(scoreBg)) FillRoundRect(g, br, scoreRect, S(4));
-                using (var br = new SolidBrush(scoreFg)) g.DrawString(item.Score + "分", _fontBadge, br, scoreRect, centerFmt);
+                using (var br = new SolidBrush(scoreFg)) g.DrawString(item.HasHistory ? item.Score + "分" : "—", _fontBadge, br, scoreRect, centerFmt);
 
                 // +自选 button on far right
                 bool inWl = _isInWatchlist != null && _isInWatchlist(item.Symbol);
@@ -429,26 +527,63 @@ namespace StockFloat
                 using (var br = new SolidBrush(Color.FromArgb(234, 238, 244)))
                     g.DrawString(item.Name + " " + item.Code, _fontTitle, br, nameRect, leftFmt);
 
-                // Row 2: Setup tag + Entry Zone + Stop Loss
-                int r2Y = y + S(31);
-                int r2H = S(19);
-                var tagRect = new Rectangle(padX + S(8), r2Y + S(1), S(54), S(17));
+                int left = padX + S(8), right = cardRect.Right - S(8);
+                var tagRect = new Rectangle(left, y + S(31), S(58), S(18));
                 Color tagBg = _cfg.StealthMode ? Color.FromArgb(52, 56, 64) : Color.FromArgb(30, 58, 86);
-                Color tagFg = _cfg.StealthMode ? Color.FromArgb(196, 202, 210) : Color.FromArgb(116, 196, 255);
+                Color tagFg = _cfg.StealthMode ? Color.LightGray : Color.FromArgb(116, 196, 255);
                 using (var br = new SolidBrush(tagBg)) FillRoundRect(g, br, tagRect, S(4));
-                using (var br = new SolidBrush(tagFg)) g.DrawString(item.Tag ?? "观察", _fontBadge, br, tagRect, centerFmt);
+                using (var br = new SolidBrush(tagFg)) g.DrawString(item.Tag, _fontBadge, br, tagRect, centerFmt);
+                var flow = item.InstFlow;
+                bool measured = flow != null && flow.HasFlowData;
+                string net = measured ? "主力 " + flow.FormatNetWan(flow.MainNetWan) : "主力 —";
+                Color neutral = Color.FromArgb(178, 188, 202);
+                Color flowColor = _cfg.StealthMode || !measured || flow.MainNetWan == 0 ? neutral :
+                    (flow.MainNetWan > 0 ? ColorUp : ColorDown);
+                var flowRect = new Rectangle(right - S(111), tagRect.Y, S(111), tagRect.Height);
+                using (var br = new SolidBrush(flowColor)) g.DrawString(net, _fontSmall, br, flowRect, rightFmt);
+                using (var br = new SolidBrush(scoreFg))
+                    g.DrawString(item.Review, _fontSmall, br, new Rectangle(tagRect.Right + S(6), tagRect.Y,
+                        flowRect.Left - tagRect.Right - S(6), tagRect.Height), leftFmt);
 
-                string planTxt = "建仓 " + item.EntryZone + "   止损 " + item.StopLoss;
-                var planRect = new Rectangle(tagRect.Right + S(6), r2Y, cardRect.Right - tagRect.Right - S(14), r2H);
-                using (var br = new SolidBrush(Color.FromArgb(204, 212, 222)))
-                    g.DrawString(planTxt, _fontMono, br, planRect, leftFmt);
-
-                // Row 3: Reason summary
-                int r3Y = y + S(53);
-                var reasonRect = new Rectangle(padX + S(8), r3Y, cardW - S(16), S(17));
-                using (var br = new SolidBrush(Color.FromArgb(142, 152, 166)))
-                    g.DrawString(item.Reason ?? "", _fontSmall, br, reasonRect, leftFmt);
+                var heat = item.Heat;
+                if (heat != null)
+                {
+                    bool both = heat.EastRank > 0 && heat.ThsRank > 0;
+                    string ranks = heat.EastRank > 0 ? "东财 #" + heat.EastRank : "";
+                    if (heat.ThsRank > 0) ranks += (both ? "     " : "") + "同花顺 #" + heat.ThsRank;
+                    Color hot = _cfg.StealthMode ? neutral : Color.FromArgb(255, 188, 110);
+                    using (var br = new SolidBrush(hot))
+                    {
+                        g.DrawString((both ? "双榜   " : "上榜   ") + ranks, _fontSmall, br,
+                            new Rectangle(left, y + S(52), right - left - S(105), S(19)), leftFmt);
+                        g.DrawString("排序 +" + item.HeatBonus.ToString("F1"), _fontSmall, br,
+                            new Rectangle(right - S(100), y + S(52), S(100), S(19)), rightFmt);
+                    }
+                }
+                else
+                {
+                    using (var br = new SolidBrush(neutral))
+                        g.DrawString("无可用排名 · 排序不加分", _fontSmall, br,
+                            new Rectangle(left, y + S(52), right - left, S(19)), leftFmt);
+                }
+                string metrics = "3日 " + (item.HasHistory ? item.Change3Days.ToString("+0.0;-0.0;0.0") + "%" : "—") +
+                    "    量比 " + (item.VolumeRatio > 0 ? item.VolumeRatio.ToString("F2") : "—") +
+                    "    换手 " + (item.TurnoverRate > 0 ? item.TurnoverRate.ToString("F1") + "%" : "—") +
+                    "    MA5 " + (item.HasHistory ? item.Ma5.ToString("F2") : "—");
+                using (var br = new SolidBrush(neutral))
+                    g.DrawString(metrics, _fontSmall, br, new Rectangle(left, y + S(72), right - left, S(19)), leftFmt);
+                using (var pen = new Pen(Color.FromArgb(56, 61, 70)))
+                    g.DrawLine(pen, left, y + S(93), right, y + S(93));
+                string plan = item.HasHistory ? "参考区间  " + item.EntryZone + "      止损参考  " + item.StopLoss :
+                    "历史数据不足，暂不展示参考区间";
+                using (var br = new SolidBrush(Color.FromArgb(208, 217, 230)))
+                    g.DrawString(plan, _fontSmall, br, new Rectangle(left, y + S(97), right - left, S(20)), leftFmt);
+                if (item.Trend != null && g.MeasureString(plan, _fontSmall).Width < right - left - S(68))
+                    DrawTrend(g, item.Trend, new Rectangle(right - S(61), y + S(99), S(59), S(15)));
             }
+            leftFmt.Dispose();
+            rightFmt.Dispose();
+            centerFmt.Dispose();
 
             if (MaxScroll > 0)
             {
@@ -460,12 +595,27 @@ namespace StockFloat
             }
         }
 
+        private void DrawTrend(Graphics g, double[] closes, Rectangle area)
+        {
+            double low = closes.Min(), span = closes.Max() - low;
+            var points = new PointF[closes.Length];
+            for (int i = 0; i < closes.Length; i++)
+            {
+                float fraction = span > 0 ? (float)((closes[i] - low) / span) : 0.5f;
+                points[i] = new PointF(area.Left + i * area.Width / (closes.Length - 1f),
+                    area.Bottom - fraction * area.Height);
+            }
+            Color color = _cfg.StealthMode ? Color.Silver : Color.FromArgb(104, 178, 235);
+            using (var pen = new Pen(color, _scale)) g.DrawLines(pen, points);
+        }
+
         private void DrawCenterText(Graphics g, string text)
         {
             using (var br = new SolidBrush(Color.FromArgb(148, 156, 168)))
             {
                 var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                 g.DrawString(text, _fontSmall, br, new Rectangle(S(16), 0, Width - S(32), Height), sf);
+                sf.Dispose();
             }
         }
 

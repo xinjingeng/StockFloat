@@ -23,6 +23,13 @@ namespace StockFloat
         private List<KLineBar> _klines = new List<KLineBar>();
         private bool _isKLineMode;
         private int _loadSeq;
+        private bool _chartBusy;
+        private DateTime _nextDayRefresh, _nextMinuteRefresh;
+        private readonly int[] _ranges = { 20, 60, 120 };
+        private readonly List<Button> _rangeButtons = new List<Button>();
+        private Panel _tabLeft;
+        private string _chartStatus = "";
+        private bool _hovering;
 
         private Label _lblName;
         private Button _btnPinBall;
@@ -34,6 +41,7 @@ namespace StockFloat
         private Button _btnTabMin;
         private Button _btnTabDay;
         private Label _lblHoverInfo;
+        private InstFlowStrip _instStrip;
         private StockChartCanvas _chart;
         private OrderBookCanvas _orderBook;
 
@@ -225,6 +233,13 @@ namespace StockFloat
                 _statsGrid.Controls.Add(cell, i % 3, i / 3);
             }
 
+            // 3.5 Institutional Buy/Sell Probability Bar
+            _instStrip = new InstFlowStrip(_cfg, _scale)
+            {
+                Dock = DockStyle.Top,
+                Height = S(34)
+            };
+
             // 4. Chart Tab Bar + Hover Info (Dock-based so it never clips off-screen)
             var tabRow = new Panel
             {
@@ -245,6 +260,16 @@ namespace StockFloat
             _btnTabDay.Click += (s, e) => SwitchChartMode(true);
             tabLeft.Controls.AddRange(new Control[] { _btnTabMin, _btnTabDay });
 
+            _tabLeft = tabLeft;
+            foreach (int range in _ranges)
+            {
+                int days = range;
+                var option = MakeTabBtn(days + "日", S(112 + _rangeButtons.Count * 45));
+                option.Width = S(days == 120 ? 54 : 44);
+                option.Click += delegate { SelectRange(days); };
+                tabLeft.Controls.Add(option);
+                _rangeButtons.Add(option);
+            }
             _lblHoverInfo = new Label
             {
                 Text = "移动十字光标查看明细",
@@ -261,7 +286,7 @@ namespace StockFloat
             _orderBook = new OrderBookCanvas(_cfg)
             {
                 Dock = DockStyle.Bottom,
-                Height = S(112)
+                Height = S(126)
             };
 
             // 6. Chart Canvas fills middle
@@ -271,17 +296,36 @@ namespace StockFloat
             };
             _chart.HoverTextChanged += text =>
             {
-                _lblHoverInfo.Text = string.IsNullOrEmpty(text) ? "移动十字光标查看明细" : text;
+                _hovering = !string.IsNullOrEmpty(text);
+                _lblHoverInfo.Text = _hovering ? text : _chartStatus;
             };
 
             Controls.Add(_chart);
             Controls.Add(_orderBook);
             Controls.Add(tabRow);
+            Controls.Add(_instStrip);
             Controls.Add(_statsGrid);
             Controls.Add(hero);
             Controls.Add(topBar);
 
+            _chart.MouseWheel += delegate(object sender, MouseEventArgs e) {
+                if (!_isKLineMode || e.Delta == 0) return;
+                int next = Array.IndexOf(_ranges, _chart.VisibleDays) - Math.Sign(e.Delta);
+                SelectRange(_ranges[Math.Max(0, Math.Min(_ranges.Length - 1, next))]);
+            };
             UpdateTabStyles();
+        }
+
+        private void SelectRange(int days)
+        {
+            _chart.SetRange(days);
+            UpdateTabStyles();
+        }
+
+        private void SetChartStatus(string text)
+        {
+            _chartStatus = text;
+            if (!_hovering) _lblHoverInfo.Text = text;
         }
 
         private Button MakeTabBtn(string text, int x)
@@ -302,6 +346,15 @@ namespace StockFloat
 
         private void UpdateTabStyles()
         {
+            _tabLeft.Width = S(_isKLineMode ? 258 : 112);
+            for (int i = 0; i < _ranges.Length; i++)
+            {
+                var b = _rangeButtons[i];
+                b.Visible = _isKLineMode;
+                bool active = _chart.VisibleDays == _ranges[i];
+                b.BackColor = active ? Color.FromArgb(40, 62, 84) : BgWindow;
+                b.ForeColor = active ? Color.White : TextMuted;
+            }
             _btnTabMin.BackColor = !_isKLineMode ? AccentBlue : Color.FromArgb(46, 48, 52);
             _btnTabMin.ForeColor = !_isKLineMode ? Color.White : TextMuted;
             _btnTabDay.BackColor = _isKLineMode ? AccentBlue : Color.FromArgb(46, 48, 52);
@@ -310,13 +363,19 @@ namespace StockFloat
 
         private void SwitchChartMode(bool kline)
         {
+            if (_isKLineMode != kline)
+            {
+                ++_loadSeq;
+                _chartBusy = false;
+            }
             _isKLineMode = kline;
             UpdateTabStyles();
             _chart.SetMode(kline);
             if (_quote != null)
             {
-                if (kline && _klines.Count == 0) LoadChartDataAsync(_quote.Symbol, false, true);
-                else if (!kline && _minutes.Count == 0) LoadChartDataAsync(_quote.Symbol, true, false);
+                _chart.SetData(_quote, _minutes, _klines, false);
+                SetChartStatus("");
+                LoadChartDataAsync();
             }
         }
 
@@ -327,15 +386,21 @@ namespace StockFloat
             UpdateQuoteDisplay();
             if (changed)
             {
+                ++_loadSeq;
+                _chartBusy = false;
+                _chart.SetMode(_isKLineMode);
+                SetChartStatus("");
                 _minutes = new List<MinutePoint>();
                 _klines = new List<KLineBar>();
+                _instStrip.SetData(quote != null ? quote.InstFlow : null);
                 _chart.SetData(quote, _minutes, _klines, true);
-                LoadChartDataAsync(quote.Symbol, true, _isKLineMode);
+                LoadChartDataAsync();
+                LoadInstFlowAsync(quote.Symbol, true);
             }
-            else if (!_isKLineMode)
+            else
             {
-                // Silently refresh intraday curve alongside quote tick
-                LoadChartDataAsync(quote.Symbol, true, false);
+                LoadChartDataAsync();
+                LoadInstFlowAsync(quote.Symbol, false);
             }
         }
 
@@ -345,38 +410,87 @@ namespace StockFloat
             if (!string.Equals(_quote.Symbol, quote.Symbol, StringComparison.OrdinalIgnoreCase)) return;
             _quote = quote;
             UpdateQuoteDisplay();
-            if (!_isKLineMode && QuoteService.IsTradingTimeNow())
-                LoadChartDataAsync(quote.Symbol, true, false);
+            if (QuoteService.IsTradingTimeNow())
+            {
+                if (DateTime.UtcNow >= (_isKLineMode ? _nextDayRefresh : _nextMinuteRefresh)) LoadChartDataAsync();
+                LoadInstFlowAsync(quote.Symbol, false);
+            }
         }
 
-        private async void LoadChartDataAsync(string symbol, bool loadMin, bool loadDay)
+        private async void LoadInstFlowAsync(string symbol, bool force)
         {
-            int seq = ++_loadSeq;
+            if (string.IsNullOrEmpty(symbol)) return;
             try
             {
-                if (loadMin)
+                var qMap = new Dictionary<string, StockQuote>(StringComparer.OrdinalIgnoreCase);
+                if (_quote != null) qMap[_quote.Symbol] = _quote;
+                var map = await QuoteService.FetchInstFlowAsync(new[] { symbol }, qMap, force);
+                if (IsDisposed || _quote == null || !string.Equals(_quote.Symbol, symbol, StringComparison.OrdinalIgnoreCase)) return;
+                InstitutionalFlowInfo info;
+                if (map != null && map.TryGetValue(symbol, out info))
                 {
-                    var mins = await QuoteService.FetchMinuteAsync(symbol);
-                    if (IsDisposed || _quote == null || !string.Equals(_quote.Symbol, symbol, StringComparison.OrdinalIgnoreCase)) return;
-                    _minutes = mins;
-                }
-                if (loadDay)
-                {
-                    var ks = await QuoteService.FetchDailyKLineAsync(symbol, 60);
-                    if (IsDisposed || _quote == null || !string.Equals(_quote.Symbol, symbol, StringComparison.OrdinalIgnoreCase)) return;
-                    _klines = ks;
-                }
-                if (seq == _loadSeq || !IsDisposed)
-                {
-                    _chart.SetData(_quote, _minutes, _klines, false);
+                    _quote.InstFlow = info;
+                    _instStrip.SetData(info);
                 }
             }
             catch { }
         }
 
+        private async void LoadChartDataAsync()
+        {
+            if (_chartBusy || _quote == null || IsDisposed) return;
+            _chartBusy = true;
+            string symbol = _quote.Symbol;
+            bool day = _isKLineMode;
+            bool success = false;
+            int seq = ++_loadSeq;
+            _chart.SetData(_quote, _minutes, _klines, day ? _klines.Count == 0 : _minutes.Count == 0);
+            try
+            {
+                if (day)
+                {
+                    // Extra history gives the first visible candle a full MA20 window.
+                    var bars = await QuoteService.FetchDailyKLineAsync(symbol, _ranges.Last() + 19);
+                    if (seq == _loadSeq && bars.Count > 0)
+                    {
+                        _klines = bars;
+                        success = true;
+                        SetChartStatus("截至 " + bars.Last().Date.Substring(5));
+                    }
+                }
+                else
+                {
+                    var mins = await QuoteService.FetchMinuteAsync(symbol);
+                    if (seq == _loadSeq && mins.Count > 0)
+                    {
+                        _minutes = mins;
+                        success = true;
+                        SetChartStatus("分时截至 " + mins.Last().Date + " " + mins.Last().Time);
+                    }
+                }
+            }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message); }
+            finally
+            {
+                if (seq == _loadSeq && !IsDisposed)
+                {
+                    _chartBusy = false;
+                    if (!success)
+                    {
+                        bool cached = day ? _klines.Count > 0 : _minutes.Count > 0;
+                        SetChartStatus(cached ? "刷新失败 · 缓存" : "行情暂不可用");
+                    }
+                    if (day) _nextDayRefresh = DateTime.UtcNow.AddSeconds(success ? 60 : 15);
+                    else _nextMinuteRefresh = DateTime.UtcNow.AddSeconds(success ? 3 : 12);
+                    _chart.SetData(_quote, _minutes, _klines, false);
+                }
+            }
+        }
+
         public void RefreshTheme()
         {
             UpdateQuoteDisplay();
+            _instStrip.Invalidate();
             _chart.Invalidate();
             _orderBook.Invalidate();
         }
@@ -497,13 +611,25 @@ namespace StockFloat
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             BackColor = Color.FromArgb(24, 25, 28);
+            VisibleDays = 60;
             Cursor = Cursors.Cross;
+        }
+
+        public int VisibleDays { get; private set; }
+        private int FirstBar { get { return Math.Max(0, _klines.Count - VisibleDays); } }
+
+        public void SetRange(int days)
+        {
+            VisibleDays = days;
+            if (_mousePos.X >= 0) UpdateHoverIndex(_mousePos.X);
+            Invalidate();
         }
 
         public void SetMode(bool kline)
         {
             _isKLine = kline;
             _hoverIdx = -1;
+            _mousePos = new Point(-1, -1);
             RaiseHoverText("");
             Invalidate();
         }
@@ -520,6 +646,7 @@ namespace StockFloat
             _minutes = mins ?? new List<MinutePoint>();
             _klines = ks ?? new List<KLineBar>();
             _loading = loading;
+            if (_mousePos.X >= 0) UpdateHoverIndex(_mousePos.X);
             Invalidate();
         }
 
@@ -532,8 +659,9 @@ namespace StockFloat
         {
             base.OnMouseMove(e);
             _mousePos = e.Location;
+            int previous = _hoverIdx;
             UpdateHoverIndex(e.X);
-            Invalidate();
+            if (previous != _hoverIdx) Invalidate();
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -556,8 +684,12 @@ namespace StockFloat
                 if (_minutes.Count == 0) { _hoverIdx = -1; return; }
                 int totalSlots = Math.Max(241, _minutes.Count);
                 int idx = (int)Math.Round(((double)(x - left) / chartW) * (totalSlots - 1));
-                if (idx >= _minutes.Count) idx = _minutes.Count - 1;
-                if (idx < 0) idx = 0;
+                if (idx >= _minutes.Count)
+                {
+                    _hoverIdx = -1;
+                    RaiseHoverText("");
+                    return;
+                }
                 _hoverIdx = idx;
                 var pt = _minutes[idx];
                 double prev = _quote != null && _quote.PrevClose > 0 ? _quote.PrevClose : pt.Price;
@@ -568,14 +700,14 @@ namespace StockFloat
             else
             {
                 if (_klines.Count == 0) { _hoverIdx = -1; return; }
-                int idx = (int)Math.Floor(((double)(x - left) / chartW) * _klines.Count);
+                int idx = FirstBar + (int)Math.Floor(((double)(x - left) / chartW) * (_klines.Count - FirstBar));
                 idx = Math.Max(0, Math.Min(_klines.Count - 1, idx));
                 _hoverIdx = idx;
                 var b = _klines[idx];
                 double prev = idx > 0 ? _klines[idx - 1].Close : b.Open;
                 double pct = prev > 0 ? (b.Close - prev) / prev * 100.0 : 0;
                 string sign = pct > 0 ? "+" : "";
-                RaiseHoverText(b.Date.Substring(5) + " 开" + b.Open.ToString("F2") + " 收" + b.Close.ToString("F2") + " (" + sign + pct.ToString("F2") + "%)");
+                RaiseHoverText(b.Date.Substring(5) + "  " + sign + pct.ToString("F2") + "%");
             }
         }
 
@@ -586,7 +718,7 @@ namespace StockFloat
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(BackColor);
 
-            int left = 10, right = Width - 10, top = 8, bottom = Height - 18;
+            int left = 10, right = Width - 10, top = 8, bottom = Height - S(18);
             if (right - left < 60 || bottom - top < 60) return;
 
             int priceH = (int)((bottom - top) * 0.72);
@@ -616,7 +748,7 @@ namespace StockFloat
         {
             if (_minutes.Count == 0)
             {
-                DrawCentered(g, "暂无分时数据", priceRect);
+                DrawCentered(g, "分时暂不可用，点击「分时」重试", priceRect);
                 return;
             }
 
@@ -685,6 +817,14 @@ namespace StockFloat
                     g.DrawLines(linePen, pricePts);
             }
 
+            if (pricePts.Length > 0)
+            {
+                PointF last = pricePts[pricePts.Length - 1];
+                float radius = S(3);
+                using (var marker = new SolidBrush(_cfg.StealthMode ? Color.LightGray : Color.FromArgb(96,195,255)))
+                    g.FillEllipse(marker, last.X - radius, last.Y - radius, radius * 2, radius * 2);
+            }
+
             // Axis labels (price left, pct right)
             double maxPct = prev > 0 ? (maxDev / prev * 100.0) : 0;
             Color upTxt = _cfg.StealthMode ? Color.FromArgb(150, 156, 165) : ColorUp;
@@ -744,13 +884,24 @@ namespace StockFloat
         {
             if (_klines.Count == 0)
             {
-                DrawCentered(g, "暂无日K数据", priceRect);
+                DrawCentered(g, "日K暂不可用，点击「日K」重试", priceRect);
                 return;
             }
 
-            double yMax = _klines.Max(b => b.High);
-            double yMin = _klines.Min(b => b.Low);
-            double maxVol = Math.Max(1.0, _klines.Max(b => b.Volume));
+            int first = FirstBar;
+            double yMax = _klines.Skip(first).Max(b => b.High);
+            double yMin = _klines.Skip(first).Min(b => b.Low);
+            double maxVol = Math.Max(1.0, _klines.Skip(first).Max(b => b.Volume));
+            if (!_cfg.StealthMode)
+            {
+                foreach (int period in new[] { 5, 10, 20 })
+                    for (int i = Math.Max(first, period - 1); i < _klines.Count; i++)
+                    {
+                        double ma = CalcMa(i, period);
+                        yMax = Math.Max(yMax, ma);
+                        yMin = Math.Min(yMin, ma);
+                    }
+            }
             double span = Math.Max(0.01, yMax - yMin);
             yMax += span * 0.06;
             yMin -= span * 0.06;
@@ -761,17 +912,17 @@ namespace StockFloat
             }
 
             int n = _klines.Count;
-            float step = (float)priceRect.Width / n;
+            float step = (float)priceRect.Width / (n - first);
             float bodyW = Math.Max(2f, step * 0.65f);
 
             var ma5 = new List<PointF>();
             var ma10 = new List<PointF>();
             var ma20 = new List<PointF>();
 
-            for (int i = 0; i < n; i++)
+            for (int i = first; i < n; i++)
             {
                 var b = _klines[i];
-                float cx = priceRect.Left + (i + 0.5f) * step;
+                float cx = priceRect.Left + (i - first + 0.5f) * step;
                 float yHigh = priceRect.Top + (float)((yMax - b.High) / (yMax - yMin)) * priceRect.Height;
                 float yLow = priceRect.Top + (float)((yMax - b.Low) / (yMax - yMin)) * priceRect.Height;
                 float yOpen = priceRect.Top + (float)((yMax - b.Open) / (yMax - yMin)) * priceRect.Height;
@@ -811,15 +962,33 @@ namespace StockFloat
 
             using (var br = new SolidBrush(Color.FromArgb(120, 128, 138)))
             {
-                g.DrawString(_klines[0].Date.Substring(5), _fontAxis, br, volRect.Left, volRect.Bottom + 2);
-                g.DrawString("MA5/10/20", _fontAxis, br, volRect.Left + volRect.Width / 2 - 26, volRect.Bottom + 2);
-                g.DrawString(_klines[n - 1].Date.Substring(5), _fontAxis, br, volRect.Right - 34, volRect.Bottom + 2);
+                if (_hoverIdx < first)
+                {
+                    g.DrawString(_klines[first].Date.Substring(5), _fontAxis, br, volRect.Left, volRect.Bottom + 2);
+                    DrawAxisText(g, _klines[n - 1].Date.Substring(5), br.Color, volRect.Right, volRect.Bottom + 2, true);
+                }
+                if (!_cfg.StealthMode)
+                {
+                    int at = _hoverIdx >= first && _hoverIdx < n ? _hoverIdx : n - 1;
+                    int[] periods = { 5, 10, 20 };
+                    Color[] colors = { Color.WhiteSmoke, Color.FromArgb(245,190,66), Color.FromArgb(192,132,252) };
+                    int slot = (volRect.Width - S(72)) / 3;
+                    for (int k = 0; k < periods.Length; k++)
+                    {
+                        int period = periods[k];
+                        string caption = "MA" + period;
+                        if (at + 1 >= period) caption += " " + CalcMa(at, period).ToString("F2");
+                        if (g.MeasureString(caption, _fontAxis).Width > slot) caption = "MA" + period;
+                        int x = volRect.Left + S(36) + k * slot;
+                        DrawAxisText(g, caption, colors[k], x, volRect.Bottom + 2, false);
+                    }
+                }
             }
 
-            if (_hoverIdx >= 0 && _hoverIdx < n)
+            if (_hoverIdx >= first && _hoverIdx < n)
             {
                 var b = _klines[_hoverIdx];
-                float cx = priceRect.Left + (_hoverIdx + 0.5f) * step;
+                float cx = priceRect.Left + (_hoverIdx - first + 0.5f) * step;
                 float cy = priceRect.Top + (float)((yMax - b.Close) / (yMax - yMin)) * priceRect.Height;
                 double prevC = _hoverIdx > 0 ? _klines[_hoverIdx - 1].Close : b.Open;
                 double pct = prevC > 0 ? (b.Close - prevC) / prevC * 100.0 : 0.0;
@@ -835,7 +1004,7 @@ namespace StockFloat
                 }
 
                 DrawAxisBadge(g, b.Close.ToString("F2"), priceRect.Left + 1, (int)cy, false, Color.FromArgb(220, 34, 78, 128), Color.White);
-                DrawBottomBadge(g, b.Date.Substring(5), (int)cx, volRect.Bottom + 1, volRect.Left, volRect.Right);
+
 
                 string volStr = b.Volume >= 10000 ? (b.Volume / 10000.0).ToString("F1") + "万" : b.Volume.ToString("F0");
                 var rows = new[]
@@ -975,61 +1144,208 @@ namespace StockFloat
             BackColor = Color.FromArgb(34, 35, 38);
         }
 
+        private readonly ToolTip _tip = new ToolTip { InitialDelay = 250, ReshowDelay = 50, AutoPopDelay = 8000 };
+        private const TextFormatFlags Align = TextFormatFlags.Right | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+
         public void SetQuote(StockQuote q)
         {
             _quote = q;
+            if (IsHandleCreated && Visible) UpdateTip(PointToClient(Cursor.Position));
+            Invalidate();
+        }
+
+        internal static string AmountText(double price, long volume, int lotSize, bool exactYuan)
+        {
+            if (price <= 0 || double.IsNaN(price) || double.IsInfinity(price) || volume <= 0 || lotSize <= 0)
+                return "—";
+            decimal amount = (decimal)price * volume * lotSize;
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            if (exactYuan) return amount.ToString("#,##0.##", culture);
+            decimal yi = amount / 100000000m;
+            if (yi < 0.00000001m) return "<0.00000001";
+            return yi.ToString(yi >= 0.01m ? "F4" : yi >= 0.0001m ? "F6" : "F8", culture);
+        }
+
+        private string QuoteText(double price)
+        {
+            return price > 0 ? price.ToString("F" + _quote.BookPriceDigits,
+                System.Globalization.CultureInfo.InvariantCulture) : "—";
+        }
+
+        private void UpdateTip(Point pt)
+        {
+            string text = "";
+            if (_quote != null && _quote.Loaded && ClientRectangle.Contains(pt))
+            {
+                int index = ((pt.Y + 1) * 6 - 1) / Height - 1;
+                if (index >= 0 && index < 5)
+                {
+                    bool bid = pt.X < Width / 2;
+                    double price = bid ? _quote.BidPrice[index] : _quote.AskPrice[index];
+                    long volume = bid ? _quote.BidVol[index] : _quote.AskVol[index];
+                    text = (bid ? "买" : "卖") + (index + 1) + "  ";
+                    if (price <= 0 || volume <= 0) text += "暂无有效挂单数据";
+                    else if (_quote.BookLotSize <= 0) text += "数量单位未确认，暂不计算挂单额";
+                    else text += QuoteText(price) + " 元 × " + volume + " 手 × " + _quote.BookLotSize +
+                        " 股/份 = " + AmountText(price, volume, _quote.BookLotSize, true) + " 元";
+                }
+            }
+            if (_tip.GetToolTip(this) != text) _tip.SetToolTip(this, text);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            UpdateTip(e.Location);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _tip.Dispose(); _fontLabel.Dispose(); _fontNum.Dispose(); }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            if (Width < 100 || Height < 60) return;
+            bool loaded = _quote != null && _quote.Loaded;
+            int half = Width / 2;
+            int lotSize = loaded ? _quote.BookLotSize : 0;
+            Color muted = Color.FromArgb(166, 177, 192);
+            using (var best = new SolidBrush(_cfg.StealthMode ? Color.FromArgb(48,50,54) : Color.FromArgb(39,52,66)))
+                g.FillRectangle(best, 0, Height / 6, Width, Height * 2 / 6 - Height / 6);
+            using (var pen = new Pen(Color.FromArgb(63, 68, 76)))
+            {
+                g.DrawLine(pen, 0, 0, Width, 0);
+                g.DrawLine(pen, half, 0, half, Height);
+            }
+
+            for (int side = 0; side < 2; side++)
+            {
+                bool bid = side == 0;
+                int origin = side * half;
+                for (int row = 0; row <= 5; row++)
+                {
+                    int y = Height * row / 6;
+                    int h = Height * (row + 1) / 6 - y;
+                    int i = row - 1;
+                    bool header = row == 0;
+                    double price = header || !loaded ? 0 : (bid ? _quote.BidPrice[i] : _quote.AskPrice[i]);
+                    long volume = header || !loaded ? 0 : (bid ? _quote.BidVol[i] : _quote.AskVol[i]);
+                    Color main = header ? muted : (row == 1 ? Color.White : Color.FromArgb(203,211,222));
+                    Color priceColor = main;
+                    if (price > 0 && !_cfg.StealthMode && _quote.PrevClose > 0)
+                    {
+                        if (price > _quote.PrevClose) priceColor = ColorUp;
+                        if (price < _quote.PrevClose) priceColor = ColorDown;
+                    }
+
+                    string label = (bid ? "买" : "卖") + (header ? "盘" : row.ToString());
+                    string qty = volume > 0 ? volume.ToString() : "—";
+                    string money = AmountText(price, volume, lotSize, false);
+                    Font font = header ? _fontLabel : _fontNum;
+                    // Both halves share proportional column boundaries, including at high DPI.
+                    int x1 = origin + half * 15 / 100;
+                    int x2 = origin + half * 40 / 100;
+                    int x3 = origin + half * 61 / 100;
+                    int end = origin + half - half / 32;
+                    var amountBox = new Rectangle(x3 + 2, y, end - x3 - 2, h);
+                    TextRenderer.DrawText(g, label, _fontLabel, new Rectangle(origin, y, x1-origin, h),
+                        row == 1 ? main : muted, Align);
+                    TextRenderer.DrawText(g, header ? "价格" : QuoteText(price), font,
+                        new Rectangle(x1 + 1, y, x2 - x1 - 1, h), priceColor, Align);
+                    TextRenderer.DrawText(g, header ? (lotSize > 0 ? "手数" : "数量") : qty, font,
+                        new Rectangle(x2 + 1, y, x3 - x2 - 1, h), main, Align | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, header ? "挂单额(亿)" : money, font, amountBox, main,
+                        Align | TextFormatFlags.EndEllipsis);
+                }
+            }
+        }
+    }
+
+    internal class InstFlowStrip : Control
+    {
+        private readonly AppConfig _cfg;
+        private readonly float _scale;
+        private int S(int px) { return (int)Math.Round(px * _scale); }
+
+        private InstitutionalFlowInfo _info;
+        private readonly Font _fontText = new Font("Microsoft YaHei UI", 7.8f, FontStyle.Bold);
+        private readonly Font _fontMono = new Font("Consolas", 7.8f);
+
+        private static readonly Color ColorUp = Color.FromArgb(232, 68, 68);
+        private static readonly Color ColorDown = Color.FromArgb(34, 186, 98);
+
+        public InstFlowStrip(AppConfig cfg, float scale)
+        {
+            _cfg = cfg;
+            _scale = scale;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            BackColor = Color.FromArgb(33, 35, 39);
+        }
+
+        public void SetData(InstitutionalFlowInfo info)
+        {
+            _info = info;
             Invalidate();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(BackColor);
 
-            using (var pen = new Pen(Color.FromArgb(54, 56, 62)))
-            {
-                g.DrawLine(pen, 0, 0, Width, 0);
-                g.DrawLine(pen, Width / 2, 4, Width / 2, Height - 4);
-            }
+            using (var pen = new Pen(Color.FromArgb(52, 56, 62)))
+                g.DrawLine(pen, 0, Height - 1, Width, Height - 1);
 
-            if (_quote == null || !_quote.Loaded) return;
-            int half = Width / 2;
-            int rowH = (Height - 8) / 5;
+            int padX = S(10);
+            int w = Width - padX * 2;
+            var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
             var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-            var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
 
-            // Left column: 买1..买5, Right column: 卖1..卖5
-            for (int i = 0; i < 5; i++)
+            if (_info == null)
             {
-                int y = 4 + i * rowH;
-
-                // Bid (买1..买5)
-                DrawBookRow(g, "买" + (i + 1), _quote.BidPrice[i], _quote.BidVol[i], 10, y, half - 18, rowH, leftFmt, rightFmt);
-                // Ask (卖1..卖5)
-                DrawBookRow(g, "卖" + (i + 1), _quote.AskPrice[i], _quote.AskVol[i], half + 10, y, half - 20, rowH, leftFmt, rightFmt);
-            }
-        }
-
-        private void DrawBookRow(Graphics g, string label, double price, long vol, int x, int y, int w, int h, StringFormat leftFmt, StringFormat rightFmt)
-        {
-            using (var brLbl = new SolidBrush(Color.FromArgb(140, 148, 158)))
-                g.DrawString(label, _fontLabel, brLbl, new Rectangle(x, y, 28, h), leftFmt);
-
-            Color pCol = Color.FromArgb(190, 196, 204);
-            if (!_cfg.StealthMode && price > 0 && _quote.PrevClose > 0)
-            {
-                if (price > _quote.PrevClose + 0.0001) pCol = ColorUp;
-                else if (price < _quote.PrevClose - 0.0001) pCol = ColorDown;
+                using (var br = new SolidBrush(Color.FromArgb(136, 144, 156)))
+                    g.DrawString("正在测算机构买卖概率与主力资金流...", _fontMono, br, new Rectangle(padX, 0, w, Height), leftFmt);
+                return;
             }
 
-            string pStr = price > 0 ? price.ToString("F2") : "--";
-            string vStr = vol > 0 ? (vol >= 10000 ? (vol / 10000.0).ToString("F1") + "万" : vol.ToString()) : "--";
+            int buyP = _info.BuyProb;
+            int sellP = _info.SellProb;
+            Color buyCol = _cfg.StealthMode ? Color.FromArgb(156, 166, 178) : ColorUp;
+            Color sellCol = _cfg.StealthMode ? Color.FromArgb(92, 98, 108) : ColorDown;
 
-            using (var brP = new SolidBrush(pCol))
-                g.DrawString(pStr, _fontNum, brP, new Rectangle(x + 28, y, 58, h), rightFmt);
-            using (var brV = new SolidBrush(Color.FromArgb(180, 188, 198)))
-                g.DrawString(vStr, _fontNum, brV, new Rectangle(x + 88, y, Math.Max(30, w - 88), h), rightFmt);
+            // Row 1: Labels (机构买XX% | 主力/超大单净流 | 卖XX%)
+            string leftTxt = "机构买 " + buyP + "% · " + (_info.SignalTag ?? "");
+            string rightTxt = _info.HasFlowData
+                ? ("主力" + _info.FormatNetWan(_info.MainNetWan) + " 超大" + _info.FormatNetWan(_info.SuperNetWan) + "  卖" + sellP + "%")
+                : ("机构卖 " + sellP + "%");
+
+            using (var brL = new SolidBrush(_cfg.StealthMode ? Color.FromArgb(212, 218, 226) : (buyP >= 55 ? Color.FromArgb(255, 134, 134) : (buyP <= 45 ? Color.FromArgb(108, 228, 160) : Color.FromArgb(212, 218, 226)))))
+                g.DrawString(leftTxt, _fontText, brL, new Rectangle(padX, S(2), S(148), S(16)), leftFmt);
+
+            using (var brR = new SolidBrush(Color.FromArgb(172, 182, 196)))
+                g.DrawString(rightTxt, _fontMono, brR, new Rectangle(padX + S(142), S(2), Math.Max(S(60), w - S(142)), S(16)), rightFmt);
+
+            // Row 2: Split probability bar
+            int barY = S(21);
+            int barH = S(7);
+            int buyW = Math.Max(S(4), (int)Math.Round(w * (buyP / 100.0)));
+            if (buyW > w - S(4)) buyW = w - S(4);
+
+            using (var brBuy = new SolidBrush(buyCol))
+                g.FillRectangle(brBuy, padX, barY, buyW, barH);
+            using (var brSell = new SolidBrush(sellCol))
+                g.FillRectangle(brSell, padX + buyW + 1, barY, Math.Max(0, w - buyW - 1), barH);
+            // Mid 50% tick marker
+            using (var penMid = new Pen(Color.FromArgb(220, 226, 234), 1f))
+                g.DrawLine(penMid, padX + w / 2, barY - 1, padX + w / 2, barY + barH + 1);
         }
     }
 }

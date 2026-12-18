@@ -239,7 +239,7 @@ namespace StockFloat
             subTab.Controls.AddRange(new Control[] { _btnSubPos, _btnSubTrades, _btnSubEvo });
 
             // 4. List Canvas
-            _canvas = new SimListCanvas(_cfg, _scale)
+            _canvas = new SimListCanvas(_cfg, _sim, _scale)
             {
                 Dock = DockStyle.Fill
             };
@@ -373,6 +373,7 @@ namespace StockFloat
     internal class SimListCanvas : Control
     {
         private readonly AppConfig _cfg;
+        private readonly SimPortfolioService _sim;
         private readonly float _scale;
         private int S(int px) { return (int)Math.Round(px * _scale); }
 
@@ -398,9 +399,10 @@ namespace StockFloat
         private static readonly Color ColorUp = Color.FromArgb(244, 78, 78);
         private static readonly Color ColorDown = Color.FromArgb(38, 200, 108);
 
-        public SimListCanvas(AppConfig cfg, float scale)
+        public SimListCanvas(AppConfig cfg, SimPortfolioService sim, float scale)
         {
             _cfg = cfg;
+            _sim = sim;
             _scale = scale;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
@@ -427,13 +429,13 @@ namespace StockFloat
             Invalidate();
         }
 
-        private int ItemStride { get { return _mode == 0 ? S(74) : (_mode == 1 ? S(50) : S(54)); } }
+        private int ItemStride { get { return _mode == 0 ? S(88) : (_mode == 1 ? S(50) : S(54)); } }
         private int ItemCount { get { return _mode == 0 ? _positions.Count : (_mode == 1 ? _trades.Count : _evoHistory.Count); } }
         private int MaxScroll
         {
             get
             {
-                int extraTop = _mode == 2 ? S(92) : 0;
+                int extraTop = _mode == 2 ? S(112) : 0;
                 return Math.Max(0, extraTop + ItemCount * ItemStride + S(12) - Height);
             }
         }
@@ -534,30 +536,37 @@ namespace StockFloat
             var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
 
             // Top live genome card
-            int genomeH = S(82);
+            int genomeH = S(100);
             var gRect = new Rectangle(padX, y, cardW, genomeH);
             using (var bg = new SolidBrush(Color.FromArgb(39, 36, 52))) g.FillRectangle(bg, gRect);
             using (var pen = new Pen(Color.FromArgb(98, 72, 148))) g.DrawRectangle(pen, gRect);
 
             var bp = _brainParams;
             using (var brTitle = new SolidBrush(Color.FromArgb(216, 180, 254)))
-                g.DrawString("每日收益自进化算法  v" + bp.Generation + "  (每交易日15:05自动复盘)", _fontTitle, brTitle,
+                g.DrawString("2-3日短线自进化算法  v" + bp.Generation + "  (实时市场+机构流)", _fontTitle, brTitle,
                     new Rectangle(padX + S(8), y + S(5), cardW - S(16), S(20)), leftFmt);
 
-            string wLine = "形态权重  回踩×" + bp.WPullback.ToString("F2") + "  启动×" + bp.WBreakout.ToString("F2") +
-                           "  支撑×" + bp.WSupport.ToString("F2") + "  企稳×" + bp.WRebound.ToString("F2");
+            string wLine = "短线形态  回踩×" + bp.WPullback.ToString("F2") + "  突破×" + bp.WBreakout.ToString("F2") +
+                           "  蓄势×" + bp.WSupport.ToString("F2") + "  反包×" + bp.WRebound.ToString("F2");
             using (var br1 = new SolidBrush(Color.FromArgb(212, 220, 232)))
                 g.DrawString(wLine, _fontMono, br1, new Rectangle(padX + S(8), y + S(27), cardW - S(16), S(16)), leftFmt);
 
             string fLine = "因子权重  动量×" + bp.WMomentum.ToString("F2") + "  量能×" + bp.WLiquidity.ToString("F2") +
-                           "  估值×" + bp.WValuation.ToString("F2");
+                           "  估值×" + bp.WValuation.ToString("F2") + "  机构×" + bp.WInstFlow.ToString("F2");
             using (var br2 = new SolidBrush(Color.FromArgb(180, 192, 208)))
                 g.DrawString(fLine, _fontMono, br2, new Rectangle(padX + S(8), y + S(44), cardW - S(16), S(16)), leftFmt);
 
-            string rLine = "风控参数  止损" + bp.StopLossPct.ToString("F1") + "%  止盈+" + bp.TakeProfitPct.ToString("F1") +
+            string rLine = "基准风控  止损" + bp.StopLossPct.ToString("F1") + "%  止盈+" + bp.TakeProfitPct.ToString("F1") +
                            "%  回撤" + bp.TrailDrawdownPct.ToString("F1") + "%  门槛" + bp.MinEntryScore + "分";
             using (var br3 = new SolidBrush(Color.FromArgb(148, 212, 190)))
                 g.DrawString(rLine, _fontMono, br3, new Rectangle(padX + S(8), y + S(61), cardW - S(16), S(16)), leftFmt);
+
+            var rg = (_sim != null && _sim.CurrentRegime != null) ? _sim.CurrentRegime : new MarketRegimeSnapshot();
+            string mLine = "实时市场[" + rg.Label + "]  止损×" + rg.SlScale.ToString("F2") +
+                           "  止盈×" + rg.TpScale.ToString("F2") + "  回撤×" + rg.TrailScale.ToString("F2") +
+                           "  保本+" + rg.BreakevenTriggerPct.ToString("F1") + "%";
+            using (var br4 = new SolidBrush(Color.FromArgb(245, 204, 122)))
+                g.DrawString(mLine, _fontMono, br4, new Rectangle(padX + S(8), y + S(78), cardW - S(16), S(16)), leftFmt);
 
             y += genomeH + S(8);
 
@@ -598,7 +607,7 @@ namespace StockFloat
         {
             int padX = S(10);
             int cardW = Width - padX * 2 - S(5);
-            int cardH = S(68);
+            int cardH = S(82);
             var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
             var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
             var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
@@ -649,13 +658,48 @@ namespace StockFloat
                 string row2 = "成本 " + p.CostPrice.ToString("F2") + "  现价 " + price.ToString("F2") +
                               "  " + p.TotalShares + "股  市值 ¥" + mv.ToString("N0");
                 using (var br = new SolidBrush(Color.FromArgb(196, 204, 214)))
-                    g.DrawString(row2, _fontMono, br, new Rectangle(padX + S(8), y + S(29), cardW - S(16), S(17)), leftFmt);
+                    g.DrawString(row2, _fontMono, br, new Rectangle(padX + S(8), y + S(28), cardW - S(16), S(16)), leftFmt);
 
-                // Row 3: T+1 status + Reason
+                // Row 3: Live Institutional Buy/Sell Probability badge + Dynamic Exit Plan
+                int instBuy = p.InstBuyProb > 0 ? p.InstBuyProb : 50;
+                int instSell = 100 - instBuy;
+                bool instBull = instBuy >= 56;
+                bool instBear = instBuy <= 44;
+                string instBadgeTxt = instBuy >= 50 ? ("机构买" + instBuy + "%") : ("机构卖" + instSell + "%");
+                var instRect = new Rectangle(padX + S(8), y + S(45), S(62), S(15));
+                Color iBg = _cfg.StealthMode
+                    ? Color.FromArgb(52, 56, 64)
+                    : (instBull ? Color.FromArgb(92, 34, 38) : (instBear ? Color.FromArgb(26, 78, 52) : Color.FromArgb(50, 54, 62)));
+                Color iFg = _cfg.StealthMode
+                    ? Color.FromArgb(205, 212, 220)
+                    : (instBull ? Color.FromArgb(255, 138, 138) : (instBear ? Color.FromArgb(110, 232, 165) : Color.FromArgb(182, 190, 202)));
+                using (var br = new SolidBrush(iBg)) g.FillRectangle(br, instRect);
+                using (var br = new SolidBrush(iFg)) g.DrawString(instBadgeTxt, _fontBadge, br, instRect, centerFmt);
+
+                string riskLine = p.RiskBrief;
+                if (string.IsNullOrEmpty(riskLine) && _sim != null)
+                {
+                    var plan = _sim.ComputeLiveExitPlan(p, q, _brainParams);
+                    string slTxt = plan.BreakevenActive ? "保本+0.3%" : ("损" + plan.EffectiveStopLossPct.ToString("F1") + "%");
+                    string tpTxt = plan.NearLimitUp
+                        ? "涨停豁免"
+                        : (p.PartialSold ? ("已减半·撤" + plan.EffectiveTrailPct.ToString("F1") + "%")
+                            : ("减半+" + plan.Stage1TakeProfitPct.ToString("F1") + "%·盈+" + plan.EffectiveTakeProfitPct.ToString("F1") + "%"));
+                    riskLine = slTxt + " · " + tpTxt;
+                }
+                else if (!string.IsNullOrEmpty(riskLine) && riskLine.StartsWith("机构"))
+                {
+                    int sep = riskLine.IndexOf(" · ");
+                    if (sep > 0) riskLine = riskLine.Substring(sep + 3);
+                }
+                using (var br = new SolidBrush(Color.FromArgb(132, 208, 188)))
+                    g.DrawString(riskLine ?? "", _fontSmall, br, new Rectangle(instRect.Right + S(5), y + S(44), Math.Max(S(60), cardW - instRect.Width - S(22)), S(17)), leftFmt);
+
+                // Row 4: T+1 status + Reason
                 string t1 = sellable > 0 ? ("可卖 " + sellable + "股") : "今日建仓(T+1次日可卖)";
-                string row3 = t1 + (string.IsNullOrEmpty(p.EntryReason) ? "" : (" · " + p.EntryReason));
+                string row4 = t1 + (string.IsNullOrEmpty(p.EntryReason) ? "" : (" · " + p.EntryReason));
                 using (var br = new SolidBrush(Color.FromArgb(138, 148, 162)))
-                    g.DrawString(row3, _fontSmall, br, new Rectangle(padX + S(8), y + S(47), cardW - S(16), S(16)), leftFmt);
+                    g.DrawString(row4, _fontSmall, br, new Rectangle(padX + S(8), y + S(62), cardW - S(16), S(16)), leftFmt);
             }
         }
 

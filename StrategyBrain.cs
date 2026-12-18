@@ -23,12 +23,13 @@ namespace StockFloat
         public double WMomentum = 1.00;   // 日内承接与涨幅
         public double WLiquidity = 1.00;  // 换手与成交额
         public double WValuation = 1.00;  // PE与市值安全垫
+        public double WInstFlow = 1.00;   // 机构资金买卖概率权重
 
-        // Risk & allocation parameters (bounded to safe A-share ranges)
-        public double StopLossPct = -5.5;       // -3.5 .. -7.5
-        public double TakeProfitPct = 8.5;      // 6.0 .. 14.0
-        public double TrailDrawdownPct = 2.8;   // 2.0 .. 4.5
-        public int MinEntryScore = 76;          // 72 .. 85
+        // Risk & allocation parameters (specialized for 2-3 day A-share short-term swings)
+        public double StopLossPct = -3.8;       // -2.5 .. -5.5
+        public double TakeProfitPct = 7.5;      // 5.0 .. 11.5
+        public double TrailDrawdownPct = 2.2;   // 1.5 .. 3.2
+        public int MinEntryScore = 76;          // 72 .. 86
         public int MaxPositions = 4;            // 3 .. 5
         public double TargetPosPct = 0.25;      // 0.22 .. 0.34
     }
@@ -74,6 +75,7 @@ namespace StockFloat
                     WMomentum = Params.WMomentum,
                     WLiquidity = Params.WLiquidity,
                     WValuation = Params.WValuation,
+                    WInstFlow = Params.WInstFlow,
                     StopLossPct = Params.StopLossPct,
                     TakeProfitPct = Params.TakeProfitPct,
                     TrailDrawdownPct = Params.TrailDrawdownPct,
@@ -103,10 +105,10 @@ namespace StockFloat
             double marketVal = 0.0;
             var tagReturns = new Dictionary<string, List<double>>
             {
-                { "多头回踩", new List<double>() },
-                { "温和启动", new List<double>() },
-                { "低位企稳", new List<double>() },
-                { "均线支撑", new List<double>() }
+                { "强股回踩", new List<double>() },
+                { "放量突破", new List<double>() },
+                { "短线反包", new List<double>() },
+                { "均线蓄势", new List<double>() }
             };
 
             // 1. Collect unrealized returns from current positions
@@ -137,9 +139,10 @@ namespace StockFloat
             double prevEquity = History.Count > 0 ? History[0].Equity : account.InitialCapital;
             double dayRetPct = prevEquity > 0 ? (equity - prevEquity) / prevEquity * 100.0 : cumRetPct;
 
-            // 3. Walk-forward 25-day K-line grid calibration for optimal (StopLoss, TakeProfit) under A-share T+1
+            // 3. Walk-forward 25-day K-line grid calibration for optimal (StopLoss, TakeProfit, TrailDrawdown) under A-share T+1
             double bestSl = Params.StopLossPct;
             double bestTp = Params.TakeProfitPct;
+            double bestTrail = Params.TrailDrawdownPct;
             bool replayCalibrated = false;
             if (replaySymbols.Count > 0)
             {
@@ -155,7 +158,7 @@ namespace StockFloat
                 }
                 if (klineMap.Count > 0)
                 {
-                    CalibrateExitThresholds(klineMap, out bestSl, out bestTp);
+                    CalibrateExitThresholds(klineMap, out bestSl, out bestTp, out bestTrail);
                     replayCalibrated = true;
                 }
             }
@@ -164,10 +167,10 @@ namespace StockFloat
             var changes = new List<string>();
             lock (_lock)
             {
-                Params.WPullback = UpdateWeight(Params.WPullback, tagReturns["多头回踩"], "多头回踩", changes);
-                Params.WBreakout = UpdateWeight(Params.WBreakout, tagReturns["温和启动"], "温和启动", changes);
-                Params.WRebound = UpdateWeight(Params.WRebound, tagReturns["低位企稳"], "低位企稳", changes);
-                Params.WSupport = UpdateWeight(Params.WSupport, tagReturns["均线支撑"], "均线支撑", changes);
+                Params.WPullback = UpdateWeight(Params.WPullback, tagReturns["强股回踩"], "强股回踩", changes);
+                Params.WBreakout = UpdateWeight(Params.WBreakout, tagReturns["放量突破"], "放量突破", changes);
+                Params.WRebound = UpdateWeight(Params.WRebound, tagReturns["短线反包"], "短线反包", changes);
+                Params.WSupport = UpdateWeight(Params.WSupport, tagReturns["均线蓄势"], "均线蓄势", changes);
 
                 // Keep mean setup weight normalized around 1.0 so score scale stays stable
                 double meanW = (Params.WPullback + Params.WBreakout + Params.WRebound + Params.WSupport) / 4.0;
@@ -179,11 +182,12 @@ namespace StockFloat
                     Params.WSupport = Clamp(Params.WSupport / meanW, 0.45, 1.85);
                 }
 
-                // Smoothly blend calibrated stop-loss / take-profit (35% learning rate to prevent overfitting)
+                // Smoothly blend calibrated 2-3 day short-term stop-loss / take-profit / trailing drawdown (35% EMA)
                 if (replayCalibrated)
                 {
-                    double nextSl = Math.Round(Clamp(Params.StopLossPct * 0.65 + bestSl * 0.35, -7.5, -3.5), 1);
-                    double nextTp = Math.Round(Clamp(Params.TakeProfitPct * 0.65 + bestTp * 0.35, 6.0, 14.0), 1);
+                    double nextSl = Math.Round(Clamp(Params.StopLossPct * 0.65 + bestSl * 0.35, -5.5, -2.5), 1);
+                    double nextTp = Math.Round(Clamp(Params.TakeProfitPct * 0.65 + bestTp * 0.35, 5.0, 11.5), 1);
+                    double nextTrail = Math.Round(Clamp(Params.TrailDrawdownPct * 0.65 + bestTrail * 0.35, 1.5, 3.2), 1);
                     if (Math.Abs(nextSl - Params.StopLossPct) >= 0.1)
                     {
                         changes.Add("止损" + Params.StopLossPct.ToString("F1") + "%→" + nextSl.ToString("F1") + "%");
@@ -193,6 +197,11 @@ namespace StockFloat
                     {
                         changes.Add("止盈" + Params.TakeProfitPct.ToString("F1") + "%→" + nextTp.ToString("F1") + "%");
                         Params.TakeProfitPct = nextTp;
+                    }
+                    if (Math.Abs(nextTrail - Params.TrailDrawdownPct) >= 0.1)
+                    {
+                        changes.Add("回撤" + Params.TrailDrawdownPct.ToString("F1") + "%→" + nextTrail.ToString("F1") + "%");
+                        Params.TrailDrawdownPct = nextTrail;
                     }
                 }
 
@@ -205,6 +214,7 @@ namespace StockFloat
                     Params.TargetPosPct = Math.Round(Clamp(Params.TargetPosPct - 0.01, 0.22, 0.34), 2);
                     Params.WValuation = Clamp(Params.WValuation * 1.06, 0.55, 1.75);
                     Params.WMomentum = Clamp(Params.WMomentum * 0.95, 0.55, 1.75);
+                    Params.WInstFlow = Clamp(Params.WInstFlow * 1.05, 0.60, 1.80);
                     changes.Add("防守调仓(门槛" + Params.MinEntryScore + "分)");
                 }
                 else if (dayRetPct >= 1.2 || (wins + losses >= 3 && (double)wins / (wins + losses) >= 0.6))
@@ -213,6 +223,7 @@ namespace StockFloat
                     Params.MinEntryScore = Math.Max(74, Params.MinEntryScore - 1);
                     Params.TargetPosPct = Math.Round(Clamp(Params.TargetPosPct + 0.01, 0.22, 0.34), 2);
                     Params.WMomentum = Clamp(Params.WMomentum * 1.05, 0.55, 1.75);
+                    Params.WInstFlow = Clamp(Params.WInstFlow * 1.03, 0.60, 1.80);
                     changes.Add("顺势增益(门槛" + Params.MinEntryScore + "分)");
                 }
 
@@ -242,14 +253,10 @@ namespace StockFloat
         private static void RecordTagReturn(Dictionary<string, List<double>> map, string text, double pct)
         {
             if (string.IsNullOrEmpty(text)) return;
-            foreach (var key in map.Keys)
-            {
-                if (text.Contains(key))
-                {
-                    map[key].Add(pct);
-                    return;
-                }
-            }
+            if (text.Contains("强股回踩") || text.Contains("多头回踩")) { map["强股回踩"].Add(pct); return; }
+            if (text.Contains("放量突破") || text.Contains("温和启动")) { map["放量突破"].Add(pct); return; }
+            if (text.Contains("短线反包") || text.Contains("低位企稳")) { map["短线反包"].Add(pct); return; }
+            if (text.Contains("均线蓄势") || text.Contains("均线支撑")) { map["均线蓄势"].Add(pct); return; }
         }
 
         private static double UpdateWeight(double current, List<double> returns, string label, List<string> changes)
@@ -264,54 +271,149 @@ namespace StockFloat
             return next;
         }
 
-        private static void CalibrateExitThresholds(Dictionary<string, List<KLineBar>> klineMap, out double bestSl, out double bestTp)
+        private static void CalibrateExitThresholds(
+            Dictionary<string, List<KLineBar>> klineMap,
+            out double bestSl,
+            out double bestTp,
+            out double bestTrail)
         {
-            double[] slGrid = { -4.0, -5.0, -5.5, -6.5 };
-            double[] tpGrid = { 6.5, 8.0, 10.0, 12.0 };
-            bestSl = -5.5;
-            bestTp = 8.5;
+            // Specialized 2-3 trading day short-term A-share T+1 grid
+            double[] slGrid = { -2.8, -3.4, -4.0, -4.8 };
+            double[] tpGrid = { 5.5, 7.0, 8.5, 10.5 };
+            double[] trailGrid = { 1.6, 2.0, 2.5, 3.0 };
+            bestSl = -3.8;
+            bestTp = 7.5;
+            bestTrail = 2.2;
             double bestObj = double.NegativeInfinity;
+
+            // Precompute 14-day ATR% per symbol for volatility-adaptive simulation
+            var atrMap = new Dictionary<string, double>();
+            foreach (var kv in klineMap)
+            {
+                var bars = kv.Value;
+                int start = Math.Max(1, bars.Count - 14);
+                double sum = 0.0;
+                int cnt = 0;
+                for (int i = start; i < bars.Count; i++)
+                {
+                    double pc = bars[i - 1].Close;
+                    if (pc <= 0) continue;
+                    double tr = Math.Max(bars[i].High - bars[i].Low,
+                        Math.Max(Math.Abs(bars[i].High - pc), Math.Abs(bars[i].Low - pc)));
+                    sum += tr / pc * 100.0;
+                    cnt++;
+                }
+                atrMap[kv.Key] = cnt > 0 ? (sum / cnt) : 3.2;
+            }
 
             foreach (double sl in slGrid)
             {
                 foreach (double tp in tpGrid)
                 {
-                    double totalRet = 0.0;
-                    double maxDd = 0.0;
-                    int trades = 0;
-
-                    foreach (var bars in klineMap.Values)
+                    foreach (double tr in trailGrid)
                     {
-                        for (int i = 5; i < bars.Count - 3; i += 4)
+                        double totalRet = 0.0;
+                        double maxDd = 0.0;
+                        int trades = 0;
+                        int wins = 0;
+
+                        foreach (var kv in klineMap)
                         {
-                            double entry = bars[i].Close;
-                            if (entry <= 0) continue;
-                            double exit = bars[bars.Count - 1].Close;
-                            // Respect T+1: earliest sell is i + 1
-                            for (int d = i + 1; d < Math.Min(bars.Count, i + 9); d++)
+                            var bars = kv.Value;
+                            double atr = atrMap[kv.Key];
+                            double effSl = Clamp(sl * 0.5 + (-Clamp(atr * 1.25, 2.6, 5.8)) * 0.5, -6.0, -2.5);
+                            double effTp = Clamp(tp * 0.5 + Clamp(atr * 2.25, 5.5, 13.0) * 0.5, 4.8, 15.0);
+                            double stage1Tp = Clamp(effTp * 0.58, 3.5, 8.0);
+                            double effTrail = Clamp(tr * 0.5 + Clamp(atr * 0.68, 1.5, 3.6) * 0.5, 1.4, 3.8);
+
+                            for (int i = 5; i < bars.Count - 2; i += 2)
                             {
-                                double lowPct = (bars[d].Low - entry) / entry * 100.0;
-                                double highPct = (bars[d].High - entry) / entry * 100.0;
-                                if (lowPct <= sl) { exit = entry * (1.0 + sl / 100.0); break; }
-                                if (highPct >= tp) { exit = entry * (1.0 + tp / 100.0); break; }
-                                exit = bars[d].Close;
-                            }
-                            double netPct = (exit - entry) / entry * 100.0 - 0.11; // ~0.11% round-trip A-share fee
-                            totalRet += netPct;
-                            if (netPct < maxDd) maxDd = netPct;
-                            trades++;
-                        }
-                    }
+                                double entry = bars[i].Close;
+                                if (entry <= 0) continue;
 
-                    if (trades > 0)
-                    {
-                        double avgRet = totalRet / trades;
-                        double obj = avgRet + maxDd * 0.25; // Risk-adjusted objective (return penalized by tail loss)
-                        if (obj > bestObj)
+                                double peak = entry;
+                                bool partialSold = false;
+                                double partialRet = 0.0;
+                                double remWeight = 1.0;
+                                double remExitPrice = bars[Math.Min(bars.Count - 1, i + 3)].Close;
+
+                                // Strict 2-3 trading day horizon (T+1 .. T+3)
+                                for (int d = i + 1; d <= Math.Min(bars.Count - 1, i + 3); d++)
+                                {
+                                    double barHigh = bars[d].High;
+                                    double barLow = bars[d].Low;
+                                    double barClose = bars[d].Close;
+                                    if (barHigh > peak) peak = barHigh;
+
+                                    double lowPct = (barLow - entry) / entry * 100.0;
+                                    double highPct = (barHigh - entry) / entry * 100.0;
+                                    double peakPct = (peak - entry) / entry * 100.0;
+
+                                    // 1. Faster short-term breakeven shield (+2.5%) or stop-loss
+                                    bool beActive = partialSold || peakPct >= 2.5;
+                                    if (beActive && lowPct <= 0.30)
+                                    {
+                                        remExitPrice = entry * 1.003;
+                                        break;
+                                    }
+                                    if (!beActive && lowPct <= effSl)
+                                    {
+                                        remExitPrice = entry * (1.0 + effSl / 100.0);
+                                        break;
+                                    }
+
+                                    // 2. Stage-1 50% partial take-profit
+                                    if (!partialSold && highPct >= stage1Tp)
+                                    {
+                                        partialSold = true;
+                                        partialRet = stage1Tp * 0.5;
+                                        remWeight = 0.5;
+                                    }
+
+                                    // 3. Full target take-profit
+                                    if (highPct >= effTp)
+                                    {
+                                        remExitPrice = entry * (1.0 + effTp / 100.0);
+                                        break;
+                                    }
+
+                                    // 4. Short-term trailing drawdown exit
+                                    if (peakPct >= 3.8)
+                                    {
+                                        double dynTrail = peakPct >= 10.0 ? Math.Max(1.4, effTrail * 0.72)
+                                            : (peakPct >= 6.5 ? Math.Max(1.6, effTrail * 0.84) : effTrail);
+                                        double drawPct = (peak - barClose) / peak * 100.0;
+                                        if (drawPct >= dynTrail)
+                                        {
+                                            remExitPrice = barClose;
+                                            break;
+                                        }
+                                    }
+
+                                    remExitPrice = barClose;
+                                }
+
+                                double remRet = (remExitPrice - entry) / entry * 100.0 * remWeight;
+                                double netPct = partialRet + remRet - 0.11;
+                                totalRet += netPct;
+                                if (netPct > 0) wins++;
+                                if (netPct < maxDd) maxDd = netPct;
+                                trades++;
+                            }
+                        }
+
+                        if (trades > 0)
                         {
-                            bestObj = obj;
-                            bestSl = sl;
-                            bestTp = tp;
+                            double avgRet = totalRet / trades;
+                            double winRate = (double)wins / trades;
+                            double obj = avgRet + maxDd * 0.24 + (winRate - 0.5) * 0.8;
+                            if (obj > bestObj)
+                            {
+                                bestObj = obj;
+                                bestSl = sl;
+                                bestTp = tp;
+                                bestTrail = tr;
+                            }
                         }
                     }
                 }
@@ -343,12 +445,13 @@ namespace StockFloat
                         Params.WMomentum = ParseD(p[7], 1.0);
                         Params.WLiquidity = ParseD(p[8], 1.0);
                         Params.WValuation = ParseD(p[9], 1.0);
-                        Params.StopLossPct = ParseD(p[10], -5.5);
-                        Params.TakeProfitPct = ParseD(p[11], 8.5);
-                        Params.TrailDrawdownPct = ParseD(p[12], 2.8);
+                        Params.StopLossPct = Clamp(ParseD(p[10], -3.8), -5.5, -2.5);
+                        Params.TakeProfitPct = Clamp(ParseD(p[11], 7.5), 5.0, 11.5);
+                        Params.TrailDrawdownPct = Clamp(ParseD(p[12], 2.2), 1.5, 3.2);
                         Params.MinEntryScore = ParseI(p[13], 76);
                         Params.MaxPositions = ParseI(p[14], 3);
                         if (p.Length >= 16) Params.TargetPosPct = ParseD(p[15], 0.27);
+                        if (p.Length >= 17) Params.WInstFlow = ParseD(p[16], 1.00);
                     }
                     else if (p[0] == "EVO" && p.Length >= 7)
                     {
@@ -383,7 +486,8 @@ namespace StockFloat
                     Params.TrailDrawdownPct.ToString("F1", CultureInfo.InvariantCulture),
                     Params.MinEntryScore,
                     Params.MaxPositions,
-                    Params.TargetPosPct.ToString("F2", CultureInfo.InvariantCulture)));
+                    Params.TargetPosPct.ToString("F2", CultureInfo.InvariantCulture),
+                    F(Params.WInstFlow)));
 
                 foreach (var h in History)
                 {
